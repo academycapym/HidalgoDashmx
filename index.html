@@ -838,6 +838,169 @@
 
         const APP_VERSION = '44.0';
 
+        /* ========== CHECKS (supervisores / líderes) ========== */
+        // Posición de columnas (0-index) en el reporte de checks: U, V, M, Y, Z, AA-AD, AE-AH, AI, AJ
+        const CHECKS_COL = { TIENDA: 2, SUP: 12, EMP: 20, ROL: 21, NOM: 24, FECHA: 25, ENTRADA: 26, SAL_COMER: 27, REG_COMER: 28, SALIDA: 29, KM_IN: 30, RNG_IN: 31, KM_OUT: 32, RNG_OUT: 33, MIN_UBIC: 34, MIN_COMIDA: 35 };
+        const CHECKS_MIN_TIEMPO = 480;
+        const CHECKS_COMIDA_MIN = 5;
+        const CHECKS_COMIDA_AVISO = 60;
+        const CHECKS_COMIDA_MAX = 75;
+        const CHECKS_KM_RANGO_FALLBACK = 0.5;
+
+        const CHECK_STATUS = {
+            OK: { key: 'OK', label: 'Correcto', chip: 'bg-green-100 text-green-700 border-green-200' },
+            COMIDA_EXTRA: { key: 'COMIDA_EXTRA', label: 'Correcto, se pasó de comida', chip: 'bg-amber-100 text-amber-700 border-amber-200' },
+            DISTANCIA: { key: 'DISTANCIA', label: 'Incorrecto por distancia', chip: 'bg-red-100 text-red-700 border-red-200' },
+            TIEMPO: { key: 'TIEMPO', label: 'Incorrecto por tiempo', chip: 'bg-red-100 text-red-700 border-red-200' },
+            COMIDA: { key: 'COMIDA', label: 'Incorrecto por comida', chip: 'bg-red-100 text-red-700 border-red-200' }
+        };
+        const CHECK_STATUS_ORDER = ['OK', 'COMIDA_EXTRA', 'DISTANCIA', 'TIEMPO', 'COMIDA'];
+
+        const CHECKS_MESES = { enero: 0, febrero: 1, marzo: 2, abril: 3, mayo: 4, junio: 5, julio: 6, agosto: 7, septiembre: 8, setiembre: 8, octubre: 9, noviembre: 10, diciembre: 11 };
+        const CHECKS_MESES_CORTO = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+        const CHECKS_DIAS_CORTO = ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'];
+
+        const checksParseNum = (v) => {
+            if (v === null || v === undefined || v === '') return null;
+            if (typeof v === 'number') return isFinite(v) ? v : null;
+            const m = String(v).replace(',', '.').match(/-?\d+(\.\d+)?/);
+            return m ? parseFloat(m[0]) : null;
+        };
+
+        /** Devuelve { key: 'YYYY-MM-DD', label } o null. Acepta "1 de diciembre de 2026", Date o serial de Excel. */
+        const checksParseDate = (v) => {
+            let y, m, d;
+            if (v instanceof Date && !isNaN(v)) { y = v.getFullYear(); m = v.getMonth(); d = v.getDate(); }
+            else if (typeof v === 'number' && v > 1) {
+                const dt = new Date(Math.round((v - 25569) * 86400 * 1000));
+                y = dt.getUTCFullYear(); m = dt.getUTCMonth(); d = dt.getUTCDate();
+            } else {
+                const s = normalizeName(String(v || '')).toLowerCase();
+                const t = s.match(/(\d{1,2})\s+de\s+([a-z]+)\s+(?:de\s+)?(\d{4})/);
+                if (t && CHECKS_MESES[t[2]] !== undefined) { d = +t[1]; m = CHECKS_MESES[t[2]]; y = +t[3]; }
+                else {
+                    const iso = s.match(/(\d{4})-(\d{2})-(\d{2})/);
+                    const dmy = s.match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+                    if (iso) { y = +iso[1]; m = +iso[2] - 1; d = +iso[3]; }
+                    else if (dmy) { d = +dmy[1]; m = +dmy[2] - 1; y = +dmy[3]; }
+                    else return null;
+                }
+            }
+            const key = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+            const dow = new Date(Date.UTC(y, m, d)).getUTCDay();
+            return { key, label: `${CHECKS_DIAS_CORTO[dow]} ${d} ${CHECKS_MESES_CORTO[m]}` };
+        };
+
+        /** Hora a segundos del día. Acepta fracción de día (Excel), Date o "HH:MM:SS". */
+        const checksTimeSecs = (v) => {
+            if (v === null || v === undefined || v === '' || v === '-') return null;
+            if (v instanceof Date && !isNaN(v)) return v.getHours() * 3600 + v.getMinutes() * 60 + v.getSeconds();
+            if (typeof v === 'number') return Math.round((v % 1) * 86400);
+            const m = String(v).match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+            return m ? (+m[1]) * 3600 + (+m[2]) * 60 + (+(m[3] || 0)) : null;
+        };
+        const checksTimeLabel = (secs) => {
+            if (secs === null || secs === undefined) return '—';
+            const h = Math.floor(secs / 3600), mi = Math.floor((secs % 3600) / 60), s = secs % 60;
+            return `${String(h).padStart(2, '0')}:${String(mi).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+        };
+
+        const checksFueraRango = (rangoTxt, km) => {
+            const r = normalizeName(String(rangoTxt || ''));
+            if (r) return r.includes('FUERA');
+            return km !== null && km > CHECKS_KM_RANGO_FALLBACK;
+        };
+
+        /** Clasifica un día (1 o más registros del mismo empleado y fecha). */
+        const classifyChecksDay = (recs) => {
+            // Si hay registros completos, se descartan los incompletos (sin salida) del mismo día
+            const completos = recs.filter(r => r.salidaSecs !== null);
+            const use = completos.length ? completos : recs;
+            const sum = (arr) => arr.reduce((a, b) => a + b, 0);
+            const mins = use.map(r => r.minUbic).filter(v => v !== null);
+            const comidas = use.map(r => r.minComida).filter(v => v !== null);
+            const minUbic = mins.length ? sum(mins) : null;
+            const minComida = comidas.length ? sum(comidas) : null;
+            const distancia = use.some(r => r.fueraIn || r.fueraOut);
+
+            const flags = [];
+            if (distancia) flags.push('DISTANCIA');
+            if (minUbic === null || minUbic < CHECKS_MIN_TIEMPO) flags.push('TIEMPO');
+            if (minComida === null || minComida < CHECKS_COMIDA_MIN || minComida > CHECKS_COMIDA_MAX) flags.push('COMIDA');
+            let status = flags[0] || 'OK';
+            if (status === 'OK' && minComida > CHECKS_COMIDA_AVISO) status = 'COMIDA_EXTRA';
+
+            const secs = (k, fn) => { const a = use.map(r => r[k]).filter(v => v !== null); return a.length ? fn(...a) : null; };
+            const first = use.find(r => r.comerOutSecs !== null) || use[0];
+            return {
+                dateKey: use[0].dateKey, dateLabel: use[0].dateLabel,
+                status, flags,
+                tiendas: Array.from(new Set(use.map(r => r.tienda).filter(Boolean))),
+                entrada: secs('entradaSecs', Math.min), salida: secs('salidaSecs', Math.max),
+                salComer: first.comerOutSecs, regComer: first.comerInSecs,
+                kmIn: use.reduce((a, r) => (r.kmIn !== null && (a === null || r.kmIn > a) ? r.kmIn : a), null),
+                kmOut: use.reduce((a, r) => (r.kmOut !== null && (a === null || r.kmOut > a) ? r.kmOut : a), null),
+                minUbic, minComida
+            };
+        };
+
+        /** rows: matriz (header:1) de la hoja. Devuelve { sups, desde, hasta, totalDias, ignorados } */
+        const buildChecksReport = (rows) => {
+            const header = rows[0] || [];
+            const c = CHECKS_COL;
+            const hOk = normalizeName(header[c.MIN_UBIC]).includes('UBICACION') && normalizeName(header[c.NOM]).includes('USUARIO') && normalizeName(header[c.SUP]).includes('SUPERVISOR');
+            if (!hOk) throw new Error('El archivo no tiene el formato esperado (columnas M, U, V, Y, Z, AA-AJ).');
+
+            const grupos = {};
+            let ignorados = 0;
+            rows.slice(1).forEach(row => {
+                const rol = normalizeName(row[c.ROL]);
+                if (!(rol === 'PROMOTOR' || rol.includes('CUBRE'))) { if (rol) ignorados++; return; }
+                const fecha = checksParseDate(row[c.FECHA]);
+                const emp = String(row[c.EMP] ?? '').trim();
+                if (!fecha || !emp) return;
+                const supName = String(row[c.SUP] ?? '').trim() || 'Sin supervisor';
+                const kmIn = checksParseNum(row[c.KM_IN]);
+                const kmOut = checksParseNum(row[c.KM_OUT]);
+                const rec = {
+                    dateKey: fecha.key, dateLabel: fecha.label,
+                    tienda: String(row[c.TIENDA] ?? '').trim(),
+                    entradaSecs: checksTimeSecs(row[c.ENTRADA]), comerOutSecs: checksTimeSecs(row[c.SAL_COMER]),
+                    comerInSecs: checksTimeSecs(row[c.REG_COMER]), salidaSecs: checksTimeSecs(row[c.SALIDA]),
+                    kmIn, kmOut,
+                    fueraIn: checksFueraRango(row[c.RNG_IN], kmIn), fueraOut: checksFueraRango(row[c.RNG_OUT], kmOut),
+                    minUbic: checksParseNum(row[c.MIN_UBIC]), minComida: checksParseNum(row[c.MIN_COMIDA])
+                };
+                const sKey = normalizeName(supName);
+                const g = (grupos[sKey] = grupos[sKey] || { name: supName, promos: {} });
+                const p = (g.promos[emp] = g.promos[emp] || { emp, name: String(row[c.NOM] ?? '').trim() || emp, rol: String(row[c.ROL] ?? '').trim(), dias: {} });
+                (p.dias[fecha.key] = p.dias[fecha.key] || []).push(rec);
+            });
+
+            const emptyCounts = () => CHECK_STATUS_ORDER.reduce((a, k) => ({ ...a, [k]: 0 }), {});
+            let desde = null, hasta = null, totalDias = 0;
+            const sups = Object.values(grupos).map(g => {
+                const counts = emptyCounts();
+                const promos = Object.values(g.promos).map(p => {
+                    const dias = Object.keys(p.dias).sort().map(k => classifyChecksDay(p.dias[k]));
+                    const pc = emptyCounts();
+                    dias.forEach(d => {
+                        pc[d.status]++; counts[d.status]++;
+                        if (!desde || d.dateKey < desde) desde = d.dateKey;
+                        if (!hasta || d.dateKey > hasta) hasta = d.dateKey;
+                    });
+                    const total = dias.length;
+                    const correctos = pc.OK + pc.COMIDA_EXTRA;
+                    return { emp: p.emp, name: p.name, rol: p.rol, dias, counts: pc, total, correctos };
+                }).sort((a, b) => a.name.localeCompare(b.name, 'es'));
+                const total = promos.reduce((a, p) => a + p.total, 0);
+                totalDias += total;
+                return { name: g.name, promos, counts, total, correctos: counts.OK + counts.COMIDA_EXTRA };
+            }).sort((a, b) => a.name.localeCompare(b.name, 'es'));
+            return { sups, desde, hasta, totalDias, ignorados };
+        };
+        /* ========== FIN CHECKS ========== */
+
         const SESSION_STORAGE_KEY = 'hidalgodash_session_v1';
         const SESSION_INACTIVITY_MS = 5 * 60 * 1000;
 
@@ -1927,6 +2090,10 @@
             const [subTabPortal, setSubTabPortal] = useState("COMUNICADOS");
             const [subTabEquipo, setSubTabEquipo] = useState("PERFIL");
             const [subTabOp, setSubTabOp] = useState("GENERAL");
+            const [checksReport, setChecksReport] = useState(null);
+            const [checksFileName, setChecksFileName] = useState("");
+            const [checksError, setChecksError] = useState("");
+            const [checksExpanded, setChecksExpanded] = useState({});
             const [seedTapCount, setSeedTapCount] = useState(0);
             const [isSeedingCatalog, setIsSeedingCatalog] = useState(false);
             
@@ -2217,6 +2384,42 @@
                 () => userRole === "ADMIN" || userRole === "SUPERVISOR",
                 [userRole]
             );
+
+            const handleChecksFile = (e) => {
+                const file = e.target.files && e.target.files[0];
+                if (!file) return;
+                setChecksError("");
+                const reader = new FileReader();
+                reader.onload = (evt) => {
+                    try {
+                        const wb = XLSX.read(new Uint8Array(evt.target.result), { type: 'array' });
+                        const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
+                        const report = buildChecksReport(rows);
+                        if (!report.totalDias) throw new Error('No se encontraron checks de promotores o cubre descansos en el archivo.');
+                        setChecksReport(report);
+                        setChecksFileName(file.name);
+                        setChecksExpanded({});
+                    } catch (err) {
+                        setChecksReport(null);
+                        setChecksFileName("");
+                        setChecksError(err.message || 'No se pudo leer el archivo.');
+                    }
+                };
+                reader.onerror = () => setChecksError('No se pudo leer el archivo.');
+                reader.readAsArrayBuffer(file);
+                e.target.value = "";
+            };
+
+            const toggleChecksOpen = (key) => setChecksExpanded(prev => ({ ...prev, [key]: !prev[key] }));
+
+            const checksVisibleSups = useMemo(() => {
+                if (!checksReport) return [];
+                if (userRole === "SUPERVISOR") {
+                    const uid = normalizeName(userId);
+                    return uid ? checksReport.sups.filter(s => normalizeName(s.name).includes(uid)) : [];
+                }
+                return checksReport.sups;
+            }, [checksReport, userRole, userId]);
 
             const carouselSlides = useMemo(() => {
                 if (!bannersCarrusel.length) return [DEFAULT_CARRUSEL_BANNER];
@@ -5131,6 +5334,9 @@
                         <button className={`tab-btn ui-lift ${activeTab==='OPERACION'?'tab-active':''}`} onClick={()=>setActiveTab('OPERACION')}>Operación</button>
                         <button className={`tab-btn ui-lift ${activeTab==='ACADEMIA'?'tab-active':''}`} onClick={()=>setActiveTab('ACADEMIA')}>Academia</button>
                         <button className={`tab-btn ui-lift ${activeTab==='EQUIPO'?'tab-active':''}`} onClick={()=>setActiveTab('EQUIPO')}>Equipo</button>
+                        {esLiderOSupervisor && (
+                            <button className={`tab-btn ui-lift ${activeTab==='CHECKS'?'tab-active':''}`} onClick={()=>setActiveTab('CHECKS')}>Checks</button>
+                        )}
                         <button className={`tab-btn ui-lift ${activeTab==='PORTAL'?'tab-active':''}`} onClick={()=>setActiveTab('PORTAL')}>Portal</button>
                     </div>
 
@@ -7150,6 +7356,133 @@
                                         </div>
                                     </div>
                                 )}
+                            </div>
+                        )}
+
+                        {activeTab === 'CHECKS' && esLiderOSupervisor && (
+                            <div className="space-y-4 animate-pop">
+                                <div className="bg-gradient-to-br from-movistar-dark via-slate-900 to-movistar-blue p-6 sm:p-7 rounded-[2rem] text-white shadow-xl relative overflow-hidden">
+                                    <div className="flex justify-between items-start gap-3">
+                                        <div className="relative z-10 flex-1">
+                                            <h2 className="font-black text-xl italic uppercase">Checks</h2>
+                                            <p className="text-[10px] font-bold text-blue-100/80 mt-1">Días correctos por supervisor · promotores y cubre descansos</p>
+                                        </div>
+                                        <div className="text-4xl opacity-60 relative z-10">📍</div>
+                                    </div>
+                                    <div className="mt-4 relative z-10 flex flex-col gap-2">
+                                        <label className="cap-btn cap-btn--primary text-center cursor-pointer">
+                                            {checksReport ? 'CARGAR OTRO ARCHIVO' : 'CARGAR ARCHIVO DE CHECKS'}
+                                            <input type="file" className="hidden" accept=".xlsx,.xls" onChange={handleChecksFile} />
+                                        </label>
+                                        {checksReport && (
+                                            <p className="text-[9px] font-bold text-blue-100/80 uppercase">
+                                                {checksFileName} · {checksReport.desde} a {checksReport.hasta} · {checksReport.totalDias} días-persona
+                                            </p>
+                                        )}
+                                        {checksError && <p className="text-[10px] font-bold text-red-300">{checksError}</p>}
+                                    </div>
+                                </div>
+
+                                <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border">
+                                    <p className="text-[8px] font-black text-gray-400 uppercase mb-2">Reglas de check</p>
+                                    <ul className="text-[10px] font-bold text-gray-600 space-y-1">
+                                        <li>Distancia: entrada o salida fuera de rango.</li>
+                                        <li>Tiempo: mínimo {CHECKS_MIN_TIEMPO} min en ubicación.</li>
+                                        <li>Comida: entre {CHECKS_COMIDA_MIN} y {CHECKS_COMIDA_MAX} min; si pasa de {CHECKS_COMIDA_AVISO} min es correcto pero se pasó de comida.</li>
+                                    </ul>
+                                </div>
+
+                                {!checksReport && !checksError && (
+                                    <div className="bg-white p-8 rounded-[1.5rem] shadow-sm border text-center">
+                                        <p className="text-[11px] font-black text-gray-500 uppercase">Sube el Excel de checks para ver los resultados</p>
+                                    </div>
+                                )}
+
+                                {checksReport && checksVisibleSups.length === 0 && (
+                                    <div className="bg-white p-6 rounded-[1.5rem] shadow-sm border text-center">
+                                        <p className="text-[11px] font-black text-gray-500 uppercase">No hay checks para tu zona en este archivo</p>
+                                    </div>
+                                )}
+
+                                {checksVisibleSups.map(sup => {
+                                    const supKey = `sup:${sup.name}`;
+                                    const supOpen = !!checksExpanded[supKey];
+                                    const pct = sup.total ? Math.round((sup.correctos / sup.total) * 100) : 0;
+                                    return (
+                                        <div key={supKey} className="bg-white rounded-[1.5rem] shadow-sm border overflow-hidden">
+                                            <button type="button" onClick={() => toggleChecksOpen(supKey)} className="w-full p-4 flex items-center justify-between gap-3 text-left active:scale-[0.99]">
+                                                <div className="min-w-0">
+                                                    <p className="text-[8px] font-black text-gray-400 uppercase">Supervisor</p>
+                                                    <p className="font-black text-sm text-movistar-dark uppercase truncate">{sup.name}</p>
+                                                    <p className="text-[10px] font-bold text-gray-500 mt-0.5">{sup.promos.length} promotores</p>
+                                                </div>
+                                                <div className="text-right shrink-0">
+                                                    <p className="font-black text-2xl text-movistar-blue leading-none">{sup.correctos}<span className="text-xs text-gray-400">/{sup.total}</span></p>
+                                                    <p className="text-[8px] font-black text-gray-400 uppercase mt-1">días correctos · {pct}%</p>
+                                                </div>
+                                                <span className="text-gray-400 text-xs">{supOpen ? '▲' : '▼'}</span>
+                                            </button>
+                                            <div className="px-4 pb-3 flex flex-wrap gap-1">
+                                                {CHECK_STATUS_ORDER.filter(k => sup.counts[k] > 0).map(k => (
+                                                    <span key={k} className={`text-[8px] font-black uppercase px-2 py-1 rounded-full border ${CHECK_STATUS[k].chip}`}>{CHECK_STATUS[k].label}: {sup.counts[k]}</span>
+                                                ))}
+                                            </div>
+                                            {supOpen && (
+                                                <div className="border-t divide-y">
+                                                    {sup.promos.map(p => {
+                                                        const pKey = `promo:${sup.name}|${p.emp}`;
+                                                        const pOpen = !!checksExpanded[pKey];
+                                                        return (
+                                                            <div key={pKey}>
+                                                                <button type="button" onClick={() => toggleChecksOpen(pKey)} className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left bg-gray-50/60">
+                                                                    <div className="min-w-0">
+                                                                        <p className="font-black text-[11px] text-movistar-dark uppercase truncate">{p.name}</p>
+                                                                        <p className="text-[8px] font-bold text-gray-400 uppercase">{p.emp} · {p.rol}</p>
+                                                                    </div>
+                                                                    <div className="text-right shrink-0">
+                                                                        <p className="font-black text-base text-movistar-blue leading-none">{p.correctos}<span className="text-[10px] text-gray-400">/{p.total}</span></p>
+                                                                        <p className="text-[7px] font-black text-gray-400 uppercase mt-0.5">días correctos</p>
+                                                                    </div>
+                                                                    <span className="text-gray-400 text-[10px]">{pOpen ? '▲' : '▼'}</span>
+                                                                </button>
+                                                                {pOpen && (
+                                                                    <div className="px-4 py-3 space-y-2">
+                                                                        {p.dias.map(d => (
+                                                                            <div key={d.dateKey} className="rounded-xl border p-3">
+                                                                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                                                                    <p className="font-black text-[11px] uppercase text-movistar-dark">{d.dateLabel}</p>
+                                                                                    <span className={`text-[8px] font-black uppercase px-2 py-1 rounded-full border ${CHECK_STATUS[d.status].chip}`}>{CHECK_STATUS[d.status].label}</span>
+                                                                                </div>
+                                                                                {d.flags.length > 1 && (
+                                                                                    <div className="flex flex-wrap gap-1 mt-1">
+                                                                                        {d.flags.map(f => (
+                                                                                            <span key={f} className="text-[7px] font-black uppercase px-1.5 py-0.5 rounded-full bg-red-50 text-red-600 border border-red-100">{CHECK_STATUS[f].label}</span>
+                                                                                        ))}
+                                                                                    </div>
+                                                                                )}
+                                                                                {d.tiendas.length > 0 && <p className="text-[9px] font-bold text-gray-500 mt-1 truncate">{d.tiendas.join(' · ')}</p>}
+                                                                                <div className="grid grid-cols-2 gap-x-3 gap-y-1 mt-2 text-[10px] font-bold text-gray-600">
+                                                                                    <span>Entrada: {checksTimeLabel(d.entrada)}</span>
+                                                                                    <span>Salida: {checksTimeLabel(d.salida)}</span>
+                                                                                    <span>Sale a comer: {checksTimeLabel(d.salComer)}</span>
+                                                                                    <span>Regresa: {checksTimeLabel(d.regComer)}</span>
+                                                                                    <span>En ubicación: {d.minUbic === null ? '—' : `${Math.round(d.minUbic)} min`}</span>
+                                                                                    <span>Comida: {d.minComida === null ? '—' : `${d.minComida.toFixed(1)} min`}</span>
+                                                                                    <span>Dist. entrada: {d.kmIn === null ? '—' : `${d.kmIn.toFixed(2)} km`}</span>
+                                                                                    <span>Dist. salida: {d.kmOut === null ? '—' : `${d.kmOut.toFixed(2)} km`}</span>
+                                                                                </div>
+                                                                            </div>
+                                                                        ))}
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </div>
+                                            )}
+                                        </div>
+                                    );
+                                })}
                             </div>
                         )}
 
