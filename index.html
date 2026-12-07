@@ -2500,23 +2500,48 @@
                 [userRole]
             );
 
+            // Lee la primera hoja de un xlsx con poca memoria: solo esa hoja y solo el rango con datos reales
             const readChecksXlsx = (e, onRows) => {
-                const file = e.target.files && e.target.files[0];
+                const input = e.target;
+                const file = input.files && input.files[0];
                 if (!file) return;
                 setChecksError("");
+                const parseSheet = (data, type) => {
+                    const wb = XLSX.read(data, { type, sheets: 0 });
+                    const ws = wb.Sheets[wb.SheetNames[0]];
+                    if (!ws) throw new Error('El archivo no tiene hojas con datos.');
+                    let maxR = 0, maxC = 0;
+                    Object.keys(ws).forEach(k => {
+                        if (k[0] === '!') return;
+                        const cell = XLSX.utils.decode_cell(k);
+                        if (cell.r > maxR) maxR = cell.r;
+                        if (cell.c > maxC) maxC = cell.c;
+                    });
+                    ws['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: maxR, c: maxC } });
+                    return XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+                };
+                const finish = (rows) => {
+                    try { onRows(rows, file.name); }
+                    catch (err) { setChecksError(err.message || 'No se pudo leer el archivo.'); }
+                };
+                const fail = (err) => setChecksError('No se pudo leer el archivo: ' + ((err && err.message) || 'error desconocido') + '. Prueba abrirlo y guardarlo de nuevo como .xlsx.');
+                const readBinary = () => {
+                    const r2 = new FileReader();
+                    r2.onload = (ev) => { let rows; try { rows = parseSheet(ev.target.result, 'binary'); } catch (err) { fail(err); return; } finish(rows); };
+                    r2.onerror = () => fail(r2.error);
+                    r2.readAsBinaryString(file);
+                };
                 const reader = new FileReader();
                 reader.onload = (evt) => {
-                    try {
-                        const wb = XLSX.read(new Uint8Array(evt.target.result), { type: 'array' });
-                        const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
-                        onRows(rows, file.name);
-                    } catch (err) {
-                        setChecksError(err.message || 'No se pudo leer el archivo.');
-                    }
+                    let rows;
+                    try { rows = parseSheet(new Uint8Array(evt.target.result), 'array'); }
+                    catch (err) { readBinary(); return; } // algunos navegadores fallan con ArrayBuffer; se reintenta como texto binario
+                    finish(rows);
                 };
-                reader.onerror = () => setChecksError('No se pudo leer el archivo.');
+                reader.onerror = () => readBinary();
                 reader.readAsArrayBuffer(file);
-                e.target.value = "";
+                // el input se limpia hasta que termina la lectura (permite volver a subir el mismo archivo)
+                setTimeout(() => { try { input.value = ""; } catch (_) { /* ignore */ } }, 1500);
             };
 
             const handleChecksFile = (e) => readChecksXlsx(e, (rows, fileName) => {
