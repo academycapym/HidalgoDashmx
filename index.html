@@ -846,15 +846,28 @@
         const CHECKS_COMIDA_AVISO = 60;
         const CHECKS_COMIDA_MAX = 75;
         const CHECKS_KM_MAX = 0.45;
+        // Corte semanal de lunes a domingo: 6 checks correctos pagan la semana completa; menos, solo los días correctos
+        const CHECKS_PAGO_SEMANA = 2200;
+        const CHECKS_DIAS_IDEAL = 6;
+        const CHECKS_PAGO_DIA = CHECKS_PAGO_SEMANA / 7;
+        const CHECKS_DIAS_INICIAL = ['L', 'M', 'M', 'J', 'V', 'S', 'D'];
+        const CHECKS_DIAS_NOMBRE = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'];
+        const checksPagoSemana = (correctos) => (correctos >= CHECKS_DIAS_IDEAL ? CHECKS_PAGO_SEMANA : correctos * CHECKS_PAGO_DIA);
 
         const CHECK_STATUS = {
             OK: { key: 'OK', label: 'Correcto', chip: 'bg-green-100 text-green-700 border-green-200' },
             COMIDA_EXTRA: { key: 'COMIDA_EXTRA', label: 'Correcto, se pasó de comida', chip: 'bg-amber-100 text-amber-700 border-amber-200' },
             DISTANCIA: { key: 'DISTANCIA', label: 'Incorrecto por distancia', chip: 'bg-red-100 text-red-700 border-red-200' },
             TIEMPO: { key: 'TIEMPO', label: 'Incorrecto por tiempo', chip: 'bg-red-100 text-red-700 border-red-200' },
-            COMIDA: { key: 'COMIDA', label: 'Incorrecto por comida', chip: 'bg-red-100 text-red-700 border-red-200' }
+            COMIDA: { key: 'COMIDA', label: 'Incorrecto por comida', chip: 'bg-red-100 text-red-700 border-red-200' },
+            SALVADO: { key: 'SALVADO', label: 'Correcto por venta', chip: 'bg-blue-100 text-blue-700 border-blue-200' }
         };
-        const CHECK_STATUS_ORDER = ['OK', 'COMIDA_EXTRA', 'DISTANCIA', 'TIEMPO', 'COMIDA'];
+        const CHECK_STATUS_ORDER = ['OK', 'COMIDA_EXTRA', 'SALVADO', 'DISTANCIA', 'TIEMPO', 'COMIDA'];
+        const CHECK_STATUS_CORRECTOS = ['OK', 'COMIDA_EXTRA', 'SALVADO'];
+
+        // Reporte de ventas (RegistroVentaUsuario): M, N, O, P, S, Y, AB, AC
+        const VENTAS_COL = { SUP: 12, USER: 13, NOM: 14, ROL: 15, FECHA: 18, PRODUCTO: 24, TEMM: 27, RECARGA: 28 };
+        const VENTAS_PRODUCTO_ORDEN = ['PREPAGO', 'PORTABILIDAD', 'PLAN PRO', 'PLAN PRO / PORTABILIDAD'];
 
         const CHECKS_MESES = { enero: 0, febrero: 1, marzo: 2, abril: 3, mayo: 4, junio: 5, julio: 6, agosto: 7, septiembre: 8, setiembre: 8, octubre: 9, noviembre: 10, diciembre: 11 };
         const CHECKS_MESES_CORTO = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
@@ -906,6 +919,18 @@
         };
 
         // Distancia correcta: 0.45 km o menos. Sin km legible se usa el texto de rango del sistema.
+        /** Lunes de la semana de una fecha 'YYYY-MM-DD'. dow: 0=lunes ... 6=domingo. */
+        const checksWeekInfo = (dateKey) => {
+            const [y, m, d] = dateKey.split('-').map(Number);
+            const t = Date.UTC(y, m - 1, d);
+            const dow = (new Date(t).getUTCDay() + 6) % 7;
+            const mon = new Date(t - dow * 86400000);
+            const sun = new Date(mon.getTime() + 6 * 86400000);
+            const iso = `${mon.getUTCFullYear()}-${String(mon.getUTCMonth() + 1).padStart(2, '0')}-${String(mon.getUTCDate()).padStart(2, '0')}`;
+            const weekLabel = `${mon.getUTCDate()} ${CHECKS_MESES_CORTO[mon.getUTCMonth()]} al ${sun.getUTCDate()} ${CHECKS_MESES_CORTO[sun.getUTCMonth()]}`;
+            return { weekKey: iso, weekLabel, dow };
+        };
+
         const checksFueraRango = (rangoTxt, km) => {
             if (km !== null) return km > CHECKS_KM_MAX;
             return normalizeName(String(rangoTxt || '')).includes('FUERA');
@@ -945,7 +970,62 @@
         };
 
         /** rows: matriz (header:1) de la hoja. Devuelve { sups, desde, hasta, totalDias, ignorados } */
-        const buildChecksReport = (rows) => {
+        /** Monto de recarga en pesos: "$200" -> 200. Textos como "Pro 16" o vacíos no cuentan. */
+        const ventasParseMonto = (v) => {
+            if (typeof v === 'number') return isFinite(v) ? v : null;
+            const m = String(v ?? '').trim().match(/^\$?\s*(\d[\d,]*(?:\.\d+)?)$/);
+            return m ? parseFloat(m[1].replace(/,/g, '')) : null;
+        };
+
+        const checksMoney = (n) => ventasMoney(n, Math.abs((Number(n) || 0) % 1) > 0.001 ? 2 : 0);
+        const ventasMoney = (n, dec = 0) => `$${(Number(n) || 0).toLocaleString('es-MX', { minimumFractionDigits: dec, maximumFractionDigits: dec })}`;
+        /** [[producto, n], ...] con las categorías conocidas primero y el resto por cantidad. */
+        const ventasProductosOrdenados = (productos) => Object.entries(productos || {}).sort((a, b) => {
+            const ia = VENTAS_PRODUCTO_ORDEN.indexOf(a[0]), ib = VENTAS_PRODUCTO_ORDEN.indexOf(b[0]);
+            if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+            return b[1] - a[1];
+        });
+
+        /** rows: matriz (header:1) del reporte de ventas. Devuelve { users, index, desde, hasta, total } */
+        const buildVentasReport = (rows) => {
+            const header = rows[0] || [];
+            const c = VENTAS_COL;
+            const hOk = normalizeName(header[c.USER]) === 'USUARIO' && normalizeName(header[c.PRODUCTO]) === 'PRODUCTO'
+                && normalizeName(header[c.TEMM]).includes('TEMM') && normalizeName(header[c.RECARGA]).includes('RECARGA');
+            if (!hOk) throw new Error('El archivo de ventas no tiene el formato esperado (columnas M, N, O, P, S, Y, AB, AC).');
+
+            const users = {};
+            const index = {};
+            let desde = null, hasta = null, total = 0;
+            rows.slice(1).forEach(row => {
+                const code = String(row[c.USER] ?? '').trim().toUpperCase();
+                const fecha = checksParseDate(row[c.FECHA]);
+                if (!code || !fecha) return;
+                const producto = normalizeName(row[c.PRODUCTO]) || 'SIN PRODUCTO';
+                const esTemm = row[c.TEMM] === true || String(row[c.TEMM] ?? '').trim().toLowerCase() === 'true';
+                const monto = ventasParseMonto(row[c.RECARGA]);
+                const u = (users[code] = users[code] || {
+                    code, name: String(row[c.NOM] ?? '').trim() || code, rol: String(row[c.ROL] ?? '').trim(),
+                    supervisor: String(row[c.SUP] ?? '').trim() || 'Sin supervisor',
+                    total: 0, productos: {}, equipos: 0, recargaTotal: 0, recargaCount: 0
+                });
+                u.total++;
+                u.productos[producto] = (u.productos[producto] || 0) + 1;
+                if (esTemm) u.equipos++;
+                if (monto !== null) { u.recargaTotal += monto; u.recargaCount++; }
+                const k = `${code}|${fecha.key}`;
+                index[k] = (index[k] || 0) + 1;
+                total++;
+                if (!desde || fecha.key < desde) desde = fecha.key;
+                if (!hasta || fecha.key > hasta) hasta = fecha.key;
+            });
+            const list = Object.values(users).map(u => ({ ...u, recargaProm: u.recargaCount ? u.recargaTotal / u.recargaCount : 0 }))
+                .sort((a, b) => b.total - a.total || a.name.localeCompare(b.name, 'es'));
+            return { users: list, index, desde, hasta, total };
+        };
+
+        /** rows: matriz de checks. salesIndex (opcional): { 'USUARIO|YYYY-MM-DD': ventas } para salvar días incorrectos. */
+        const buildChecksReport = (rows, salesIndex) => {
             const header = rows[0] || [];
             const c = CHECKS_COL;
             const hOk = normalizeName(header[c.MIN_UBIC]).includes('UBICACION') && normalizeName(header[c.NOM]).includes('USUARIO') && normalizeName(header[c.SUP]).includes('SUPERVISOR');
@@ -977,27 +1057,56 @@
                 (p.dias[fecha.key] = p.dias[fecha.key] || []).push(rec);
             });
 
-            const emptyCounts = () => CHECK_STATUS_ORDER.reduce((a, k) => ({ ...a, [k]: 0 }), {});
             let desde = null, hasta = null, totalDias = 0;
+            const semanasMap = {};
             const sups = Object.values(grupos).map(g => {
-                const counts = emptyCounts();
                 const promos = Object.values(g.promos).map(p => {
-                    const dias = Object.keys(p.dias).sort().map(k => classifyChecksDay(p.dias[k]));
-                    const pc = emptyCounts();
-                    dias.forEach(d => {
-                        pc[d.status]++; counts[d.status]++;
+                    const dias = Object.keys(p.dias).sort().map(k => {
+                        const d = classifyChecksDay(p.dias[k]);
+                        if (salesIndex) {
+                            d.ventas = salesIndex[`${p.emp.toUpperCase()}|${d.dateKey}`] || 0;
+                            // Con al menos una venta (alta) en el día, un check incorrecto se salva
+                            if (d.ventas > 0 && d.flags.length) { d.statusOriginal = d.status; d.status = 'SALVADO'; }
+                        }
+                        Object.assign(d, checksWeekInfo(d.dateKey));
+                        semanasMap[d.weekKey] = d.weekLabel;
+                        totalDias++;
                         if (!desde || d.dateKey < desde) desde = d.dateKey;
                         if (!hasta || d.dateKey > hasta) hasta = d.dateKey;
+                        return d;
                     });
-                    const total = dias.length;
-                    const correctos = pc.OK + pc.COMIDA_EXTRA;
-                    return { emp: p.emp, name: p.name, rol: p.rol, dias, counts: pc, total, correctos };
+                    return { emp: p.emp, name: p.name, rol: p.rol, dias };
                 }).sort((a, b) => a.name.localeCompare(b.name, 'es'));
-                const total = promos.reduce((a, p) => a + p.total, 0);
-                totalDias += total;
-                return { name: g.name, promos, counts, total, correctos: counts.OK + counts.COMIDA_EXTRA };
+                return { name: g.name, promos };
             }).sort((a, b) => a.name.localeCompare(b.name, 'es'));
-            return { sups, desde, hasta, totalDias, ignorados };
+            const semanas = Object.keys(semanasMap).sort().map(k => ({ key: k, label: semanasMap[k] }));
+            return { sups, desde, hasta, totalDias, ignorados, conVentas: !!salesIndex, semanas };
+        };
+
+        /** Vista de una semana (lunes a domingo): días por letra, conteos por estatus y pago por promotor. */
+        const buildChecksWeekView = (report, weekKey) => {
+            const emptyCounts = () => CHECK_STATUS_ORDER.reduce((a, k) => ({ ...a, [k]: 0 }), {});
+            const sups = report.sups.map(g => {
+                const counts = emptyCounts();
+                const promos = g.promos.map(p => {
+                    const dias = p.dias.filter(d => d.weekKey === weekKey);
+                    if (!dias.length) return null;
+                    const pc = emptyCounts();
+                    const semana = Array(7).fill(null);
+                    dias.forEach(d => {
+                        pc[d.status]++; counts[d.status]++;
+                        semana[d.dow] = CHECK_STATUS_CORRECTOS.includes(d.status) ? 'OK' : 'MAL';
+                    });
+                    const correctos = CHECK_STATUS_CORRECTOS.reduce((a, k) => a + pc[k], 0);
+                    return { emp: p.emp, name: p.name, rol: p.rol, dias, semana, counts: pc, total: dias.length, correctos, pago: checksPagoSemana(correctos) };
+                }).filter(Boolean);
+                if (!promos.length) return null;
+                const total = promos.reduce((a, p) => a + p.total, 0);
+                const correctos = CHECK_STATUS_CORRECTOS.reduce((a, k) => a + counts[k], 0);
+                const pago = promos.reduce((a, p) => a + p.pago, 0);
+                return { name: g.name, promos, counts, total, correctos, pago };
+            }).filter(Boolean);
+            return { sups, totalDias: sups.reduce((a, g) => a + g.total, 0), pagoTotal: sups.reduce((a, g) => a + g.pago, 0) };
         };
         /* ========== FIN CHECKS ========== */
 
@@ -2090,7 +2199,13 @@
             const [subTabPortal, setSubTabPortal] = useState("COMUNICADOS");
             const [subTabEquipo, setSubTabEquipo] = useState("PERFIL");
             const [subTabOp, setSubTabOp] = useState("GENERAL");
-            const [checksReport, setChecksReport] = useState(null);
+            const [checksRows, setChecksRows] = useState(null);
+            const [ventasReport, setVentasReport] = useState(null);
+            const [ventasFileName, setVentasFileName] = useState("");
+            const [checksSubTab, setChecksSubTab] = useState("CHECKS");
+            const [checksWeekSel, setChecksWeekSel] = useState("");
+            const [ventasSearch, setVentasSearch] = useState("");
+            const [ventasSupFilter, setVentasSupFilter] = useState("TODOS");
             const [checksFileName, setChecksFileName] = useState("");
             const [checksError, setChecksError] = useState("");
             const [checksExpanded, setChecksExpanded] = useState({});
@@ -2385,7 +2500,7 @@
                 [userRole]
             );
 
-            const handleChecksFile = (e) => {
+            const readChecksXlsx = (e, onRows) => {
                 const file = e.target.files && e.target.files[0];
                 if (!file) return;
                 setChecksError("");
@@ -2394,14 +2509,8 @@
                     try {
                         const wb = XLSX.read(new Uint8Array(evt.target.result), { type: 'array' });
                         const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
-                        const report = buildChecksReport(rows);
-                        if (!report.totalDias) throw new Error('No se encontraron checks de promotores o cubre descansos en el archivo.');
-                        setChecksReport(report);
-                        setChecksFileName(file.name);
-                        setChecksExpanded({});
+                        onRows(rows, file.name);
                     } catch (err) {
-                        setChecksReport(null);
-                        setChecksFileName("");
                         setChecksError(err.message || 'No se pudo leer el archivo.');
                     }
                 };
@@ -2410,16 +2519,80 @@
                 e.target.value = "";
             };
 
+            const handleChecksFile = (e) => readChecksXlsx(e, (rows, fileName) => {
+                const report = buildChecksReport(rows);
+                if (!report.totalDias) throw new Error('No se encontraron checks de promotores o cubre descansos en el archivo.');
+                setChecksRows(rows);
+                setChecksFileName(fileName);
+                setChecksExpanded({});
+            });
+
+            const handleVentasFile = (e) => readChecksXlsx(e, (rows, fileName) => {
+                const report = buildVentasReport(rows);
+                if (!report.total) throw new Error('No se encontraron ventas en el archivo.');
+                setVentasReport(report);
+                setVentasFileName(fileName);
+            });
+
             const toggleChecksOpen = (key) => setChecksExpanded(prev => ({ ...prev, [key]: !prev[key] }));
 
+            // Checks derivados: si hay archivo de ventas, los días incorrectos con venta se salvan
+            const checksReport = useMemo(
+                () => (checksRows ? buildChecksReport(checksRows, ventasReport ? ventasReport.index : null) : null),
+                [checksRows, ventasReport]
+            );
+
+            // Semana seleccionada (lunes a domingo); por defecto la más reciente del archivo
+            const checksWeekKey = useMemo(() => {
+                if (!checksReport || !checksReport.semanas.length) return '';
+                const sel = checksReport.semanas.find(w => w.key === checksWeekSel);
+                return sel ? sel.key : checksReport.semanas[checksReport.semanas.length - 1].key;
+            }, [checksReport, checksWeekSel]);
+
+            const checksWeekView = useMemo(
+                () => (checksReport && checksWeekKey ? buildChecksWeekView(checksReport, checksWeekKey) : null),
+                [checksReport, checksWeekKey]
+            );
+
             const checksVisibleSups = useMemo(() => {
-                if (!checksReport) return [];
+                if (!checksWeekView) return [];
                 if (userRole === "SUPERVISOR") {
                     const uid = normalizeName(userId);
-                    return uid ? checksReport.sups.filter(s => normalizeName(s.name).includes(uid)) : [];
+                    return uid ? checksWeekView.sups.filter(s => normalizeName(s.name).includes(uid)) : [];
                 }
-                return checksReport.sups;
-            }, [checksReport, userRole, userId]);
+                return checksWeekView.sups;
+            }, [checksWeekView, userRole, userId]);
+
+            const checksPagoVisible = useMemo(() => checksVisibleSups.reduce((a, s) => a + s.pago, 0), [checksVisibleSups]);
+
+            const ventasSupervisores = useMemo(() => {
+                if (!ventasReport) return [];
+                return Array.from(new Set(ventasReport.users.map(u => u.supervisor))).sort((a, b) => a.localeCompare(b, 'es'));
+            }, [ventasReport]);
+
+            const ventasVisibleUsers = useMemo(() => {
+                if (!ventasReport) return [];
+                let list = ventasReport.users;
+                if (userRole === "SUPERVISOR") {
+                    const uid = normalizeName(userId);
+                    list = uid ? list.filter(u => normalizeName(u.supervisor).includes(uid)) : [];
+                } else if (ventasSupFilter !== 'TODOS') {
+                    list = list.filter(u => u.supervisor === ventasSupFilter);
+                }
+                const q = normalizeName(ventasSearch);
+                if (q) list = list.filter(u => normalizeName(u.name).includes(q) || u.code.includes(q));
+                return list;
+            }, [ventasReport, userRole, userId, ventasSupFilter, ventasSearch]);
+
+            const ventasTotales = useMemo(() => {
+                const t = { ventas: 0, equipos: 0, recargaTotal: 0, recargaCount: 0, productos: {} };
+                ventasVisibleUsers.forEach(u => {
+                    t.ventas += u.total; t.equipos += u.equipos; t.recargaTotal += u.recargaTotal; t.recargaCount += u.recargaCount;
+                    Object.entries(u.productos).forEach(([k, v]) => { t.productos[k] = (t.productos[k] || 0) + v; });
+                });
+                t.recargaProm = t.recargaCount ? t.recargaTotal / t.recargaCount : 0;
+                return t;
+            }, [ventasVisibleUsers]);
 
             const carouselSlides = useMemo(() => {
                 if (!bannersCarrusel.length) return [DEFAULT_CARRUSEL_BANNER];
@@ -7371,7 +7544,7 @@
                                     </div>
                                     <div className="mt-4 relative z-10 flex flex-col gap-2">
                                         <label className="cap-btn cap-btn--primary text-center cursor-pointer">
-                                            {checksReport ? 'CARGAR OTRO ARCHIVO' : 'CARGAR ARCHIVO DE CHECKS'}
+                                            {checksRows ? 'CAMBIAR ARCHIVO DE CHECKS' : 'CARGAR ARCHIVO DE CHECKS'}
                                             <input type="file" className="hidden" accept=".xlsx,.xls" onChange={handleChecksFile} />
                                         </label>
                                         {checksReport && (
@@ -7379,32 +7552,78 @@
                                                 {checksFileName} · {checksReport.desde} a {checksReport.hasta} · {checksReport.totalDias} días-persona
                                             </p>
                                         )}
+                                        <label className="cap-btn text-center cursor-pointer bg-white/15 text-white border border-white/25">
+                                            {ventasReport ? 'CAMBIAR ARCHIVO DE VENTAS' : 'CARGAR ARCHIVO DE VENTAS (OPCIONAL)'}
+                                            <input type="file" className="hidden" accept=".xlsx,.xls" onChange={handleVentasFile} />
+                                        </label>
+                                        {ventasReport ? (
+                                            <p className="text-[9px] font-bold text-blue-100/80 uppercase">
+                                                {ventasFileName} · {ventasReport.desde} a {ventasReport.hasta} · {ventasReport.total} ventas
+                                            </p>
+                                        ) : (
+                                            <p className="text-[9px] font-bold text-blue-100/60">Con el archivo de ventas, un check incorrecto se salva si vendió al menos un alta ese día.</p>
+                                        )}
                                         {checksError && <p className="text-[10px] font-bold text-red-300">{checksError}</p>}
                                     </div>
                                 </div>
 
-                                <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border">
-                                    <p className="text-[8px] font-black text-gray-400 uppercase mb-2">Reglas de check</p>
-                                    <ul className="text-[10px] font-bold text-gray-600 space-y-1">
-                                        <li>Distancia: entrada y salida a {CHECKS_KM_MAX} km o menos.</li>
-                                        <li>Tiempo: mínimo {CHECKS_MIN_TIEMPO} min en ubicación.</li>
-                                        <li>Comida: entre {CHECKS_COMIDA_MIN} y {CHECKS_COMIDA_MAX} min; si pasa de {CHECKS_COMIDA_AVISO} min es correcto pero se pasó de comida.</li>
-                                    </ul>
+                                <div className="cap-subnav flex-wrap justify-center items-center">
+                                    <button onClick={() => setChecksSubTab("CHECKS")} className={`subtab-btn ${checksSubTab === "CHECKS" ? 'subtab-active' : 'subtab-inactive'}`}>CHECKS</button>
+                                    <button onClick={() => setChecksSubTab("VENTAS")} className={`subtab-btn ${checksSubTab === "VENTAS" ? 'subtab-active' : 'subtab-inactive'}`}>VENTAS</button>
                                 </div>
 
-                                {!checksReport && !checksError && (
+                                {checksSubTab === 'CHECKS' && (
+                                    <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border">
+                                        <p className="text-[8px] font-black text-gray-400 uppercase mb-2">Reglas de check</p>
+                                        <ul className="text-[10px] font-bold text-gray-600 space-y-1">
+                                            <li>Distancia: entrada y salida a {CHECKS_KM_MAX} km o menos.</li>
+                                            <li>Tiempo: mínimo {CHECKS_MIN_TIEMPO} min en ubicación.</li>
+                                            <li>Comida: entre {CHECKS_COMIDA_MIN} y {CHECKS_COMIDA_MAX} min; si pasa de {CHECKS_COMIDA_AVISO} min es correcto pero se pasó de comida.</li>
+                                            <li>Corte de lunes a domingo. Con {CHECKS_DIAS_IDEAL} días correctos se paga {checksMoney(CHECKS_PAGO_SEMANA)}; con menos, {checksMoney(CHECKS_PAGO_DIA)} por cada día correcto.</li>
+                                            <li>Días: <span className="text-green-600">verde</span> correcto, <span className="text-red-600">rojo</span> incorrecto, gris sin check.</li>
+                                            <li>Venta: un día incorrecto por cualquier causa se salva (correcto por venta) si vendió al menos un alta ese día. Requiere el archivo de ventas.</li>
+                                        </ul>
+                                    </div>
+                                )}
+
+                                {checksSubTab === 'CHECKS' && checksReport && checksWeekView && (
+                                    <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border space-y-2">
+                                        <div className="flex items-center justify-between gap-3">
+                                            <div>
+                                                <p className="text-[8px] font-black text-gray-400 uppercase">Semana (lunes a domingo)</p>
+                                                {checksReport.semanas.length > 1 ? (
+                                                    <select
+                                                        value={checksWeekKey}
+                                                        onChange={e => setChecksWeekSel(e.target.value)}
+                                                        className="mt-1 bg-gray-50 border p-2 rounded-xl font-black text-[11px] outline-none uppercase"
+                                                    >
+                                                        {checksReport.semanas.map(w => <option key={w.key} value={w.key}>{w.label}</option>)}
+                                                    </select>
+                                                ) : (
+                                                    <p className="font-black text-sm text-movistar-dark uppercase">{checksReport.semanas[0] ? checksReport.semanas[0].label : ''}</p>
+                                                )}
+                                            </div>
+                                            <div className="text-right">
+                                                <p className="font-black text-xl text-green-600 leading-none">{checksMoney(checksPagoVisible)}</p>
+                                                <p className="text-[8px] font-black text-gray-400 uppercase mt-1">Pago de la semana</p>
+                                            </div>
+                                        </div>
+                                    </div>
+                                )}
+
+                                {checksSubTab === 'CHECKS' && !checksReport && (
                                     <div className="bg-white p-8 rounded-[1.5rem] shadow-sm border text-center">
                                         <p className="text-[11px] font-black text-gray-500 uppercase">Sube el Excel de checks para ver los resultados</p>
                                     </div>
                                 )}
 
-                                {checksReport && checksVisibleSups.length === 0 && (
+                                {checksSubTab === 'CHECKS' && checksReport && checksVisibleSups.length === 0 && (
                                     <div className="bg-white p-6 rounded-[1.5rem] shadow-sm border text-center">
                                         <p className="text-[11px] font-black text-gray-500 uppercase">No hay checks para tu zona en este archivo</p>
                                     </div>
                                 )}
 
-                                {checksVisibleSups.map(sup => {
+                                {checksSubTab === 'CHECKS' && checksVisibleSups.map(sup => {
                                     const supKey = `sup:${sup.name}`;
                                     const supOpen = !!checksExpanded[supKey];
                                     const pct = sup.total ? Math.round((sup.correctos / sup.total) * 100) : 0;
@@ -7419,6 +7638,7 @@
                                                 <div className="text-right shrink-0">
                                                     <p className="font-black text-2xl text-movistar-blue leading-none">{sup.correctos}<span className="text-xs text-gray-400">/{sup.total}</span></p>
                                                     <p className="text-[8px] font-black text-gray-400 uppercase mt-1">días correctos · {pct}%</p>
+                                                    <p className="text-[10px] font-black text-green-600 mt-0.5">{checksMoney(sup.pago)}</p>
                                                 </div>
                                                 <span className="text-gray-400 text-xs">{supOpen ? '▲' : '▼'}</span>
                                             </button>
@@ -7434,14 +7654,21 @@
                                                         const pOpen = !!checksExpanded[pKey];
                                                         return (
                                                             <div key={pKey}>
-                                                                <button type="button" onClick={() => toggleChecksOpen(pKey)} className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left bg-gray-50/60">
-                                                                    <div className="min-w-0">
+                                                                <button type="button" onClick={() => toggleChecksOpen(pKey)} className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left bg-gray-50/60">
+                                                                    <div className="flex gap-0.5 shrink-0">
+                                                                        {CHECKS_DIAS_INICIAL.map((letra, i) => {
+                                                                            const st = p.semana[i];
+                                                                            const cls = st === 'OK' ? 'bg-green-500 text-white' : st === 'MAL' ? 'bg-red-500 text-white' : 'bg-gray-200 text-gray-400';
+                                                                            return <span key={i} title={CHECKS_DIAS_NOMBRE[i]} className={`w-4 h-4 rounded text-[8px] font-black flex items-center justify-center ${cls}`}>{letra}</span>;
+                                                                        })}
+                                                                    </div>
+                                                                    <div className="min-w-0 flex-1">
                                                                         <p className="font-black text-[11px] text-movistar-dark uppercase truncate">{p.name}</p>
-                                                                        <p className="text-[8px] font-bold text-gray-400 uppercase">{p.emp} · {p.rol}</p>
+                                                                        <p className="text-[8px] font-bold text-gray-400 uppercase truncate">{p.emp} · {p.rol}</p>
                                                                     </div>
                                                                     <div className="text-right shrink-0">
                                                                         <p className="font-black text-base text-movistar-blue leading-none">{p.correctos}<span className="text-[10px] text-gray-400">/{p.total}</span></p>
-                                                                        <p className="text-[7px] font-black text-gray-400 uppercase mt-0.5">días correctos</p>
+                                                                        <p className="text-[9px] font-black text-green-600 mt-0.5">{checksMoney(p.pago)}</p>
                                                                     </div>
                                                                     <span className="text-gray-400 text-[10px]">{pOpen ? '▲' : '▼'}</span>
                                                                 </button>
@@ -7453,6 +7680,9 @@
                                                                                     <p className="font-black text-[11px] uppercase text-movistar-dark">{d.dateLabel}</p>
                                                                                     <span className={`text-[8px] font-black uppercase px-2 py-1 rounded-full border ${CHECK_STATUS[d.status].chip}`}>{CHECK_STATUS[d.status].label}</span>
                                                                                 </div>
+                                                                                {d.statusOriginal && (
+                                                                                    <p className="text-[9px] font-bold text-blue-700 mt-1">Salvado con {d.ventas} venta{d.ventas === 1 ? '' : 's'} · originalmente: {CHECK_STATUS[d.statusOriginal].label}</p>
+                                                                                )}
                                                                                 {d.flags.length > 1 && (
                                                                                     <div className="flex flex-wrap gap-1 mt-1">
                                                                                         {d.flags.map(f => (
@@ -7470,6 +7700,7 @@
                                                                                     <span>Comida: {d.minComida === null ? '—' : `${d.minComida.toFixed(1)} min`}</span>
                                                                                     <span>Dist. entrada: {d.kmIn === null ? '—' : `${d.kmIn.toFixed(2)} km`}</span>
                                                                                     <span>Dist. salida: {d.kmOut === null ? '—' : `${d.kmOut.toFixed(2)} km`}</span>
+                                                                                    {checksReport.conVentas && <span>Ventas del día: {d.ventas || 0}</span>}
                                                                                 </div>
                                                                             </div>
                                                                         ))}
@@ -7483,6 +7714,104 @@
                                         </div>
                                     );
                                 })}
+                                {checksSubTab === 'VENTAS' && (
+                                    <div className="space-y-4">
+                                        {!ventasReport && (
+                                            <div className="bg-white p-8 rounded-[1.5rem] shadow-sm border text-center">
+                                                <p className="text-[11px] font-black text-gray-500 uppercase">Sube el archivo de ventas para ver el detalle por usuario</p>
+                                            </div>
+                                        )}
+                                        {ventasReport && (
+                                            <>
+                                                <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border space-y-2">
+                                                    <input
+                                                        type="text"
+                                                        value={ventasSearch}
+                                                        onChange={e => setVentasSearch(e.target.value)}
+                                                        placeholder="Buscar por nombre o usuario"
+                                                        className="w-full bg-gray-50 border p-3 rounded-xl font-bold text-[11px] outline-none"
+                                                    />
+                                                    {userRole === "ADMIN" && (
+                                                        <select
+                                                            value={ventasSupFilter}
+                                                            onChange={e => setVentasSupFilter(e.target.value)}
+                                                            className="w-full bg-gray-50 border p-3 rounded-xl font-black text-[11px] outline-none uppercase"
+                                                        >
+                                                            <option value="TODOS">Todos los supervisores</option>
+                                                            {ventasSupervisores.map(sName => <option key={sName} value={sName}>{sName}</option>)}
+                                                        </select>
+                                                    )}
+                                                </div>
+
+                                                <div className="grid grid-cols-2 gap-2">
+                                                    <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border text-center">
+                                                        <p className="font-black text-2xl text-movistar-blue leading-none">{ventasTotales.ventas}</p>
+                                                        <p className="text-[8px] font-black text-gray-400 uppercase mt-1">Ventas</p>
+                                                    </div>
+                                                    <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border text-center">
+                                                        <p className="font-black text-2xl text-movistar-blue leading-none">{ventasTotales.equipos}</p>
+                                                        <p className="text-[8px] font-black text-gray-400 uppercase mt-1">Equipos TEMM</p>
+                                                    </div>
+                                                    <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border text-center">
+                                                        <p className="font-black text-xl text-movistar-blue leading-none">{ventasMoney(ventasTotales.recargaTotal)}</p>
+                                                        <p className="text-[8px] font-black text-gray-400 uppercase mt-1">Recarga total</p>
+                                                    </div>
+                                                    <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border text-center">
+                                                        <p className="font-black text-xl text-movistar-blue leading-none">{ventasMoney(ventasTotales.recargaProm, 2)}</p>
+                                                        <p className="text-[8px] font-black text-gray-400 uppercase mt-1">Recarga promedio</p>
+                                                    </div>
+                                                </div>
+
+                                                <div className="flex flex-wrap gap-1 justify-center">
+                                                    {ventasProductosOrdenados(ventasTotales.productos).map(([prod, n]) => (
+                                                        <span key={prod} className="text-[8px] font-black uppercase px-2 py-1 rounded-full border bg-gray-50 text-gray-600">{prod}: {n}</span>
+                                                    ))}
+                                                </div>
+
+                                                {ventasVisibleUsers.length === 0 && (
+                                                    <div className="bg-white p-6 rounded-[1.5rem] shadow-sm border text-center">
+                                                        <p className="text-[11px] font-black text-gray-500 uppercase">Sin ventas con estos filtros</p>
+                                                    </div>
+                                                )}
+
+                                                {ventasVisibleUsers.map(u => (
+                                                    <div key={u.code} className="bg-white p-4 rounded-[1.5rem] shadow-sm border">
+                                                        <div className="flex items-start justify-between gap-3">
+                                                            <div className="min-w-0">
+                                                                <p className="font-black text-sm text-movistar-dark uppercase truncate">{u.name}</p>
+                                                                <p className="text-[8px] font-bold text-gray-400 uppercase">{u.code} · {u.rol}</p>
+                                                                <p className="text-[8px] font-bold text-gray-400 uppercase truncate">Sup: {u.supervisor}</p>
+                                                            </div>
+                                                            <div className="text-right shrink-0">
+                                                                <p className="font-black text-2xl text-movistar-blue leading-none">{u.total}</p>
+                                                                <p className="text-[8px] font-black text-gray-400 uppercase mt-1">ventas</p>
+                                                            </div>
+                                                        </div>
+                                                        <div className="flex flex-wrap gap-1 mt-3">
+                                                            {ventasProductosOrdenados(u.productos).map(([prod, n]) => (
+                                                                <span key={prod} className="text-[8px] font-black uppercase px-2 py-1 rounded-full border bg-gray-50 text-gray-600">{prod}: {n}</span>
+                                                            ))}
+                                                        </div>
+                                                        <div className="grid grid-cols-3 gap-2 mt-3 text-center">
+                                                            <div className="bg-blue-50 rounded-xl p-2">
+                                                                <p className="font-black text-sm text-movistar-blue">{u.equipos}</p>
+                                                                <p className="text-[7px] font-black text-gray-400 uppercase">Equipos TEMM</p>
+                                                            </div>
+                                                            <div className="bg-blue-50 rounded-xl p-2">
+                                                                <p className="font-black text-sm text-movistar-blue">{ventasMoney(u.recargaTotal)}</p>
+                                                                <p className="text-[7px] font-black text-gray-400 uppercase">Recarga total</p>
+                                                            </div>
+                                                            <div className="bg-blue-50 rounded-xl p-2">
+                                                                <p className="font-black text-sm text-movistar-blue">{ventasMoney(u.recargaProm, 2)}</p>
+                                                                <p className="text-[7px] font-black text-gray-400 uppercase">Recarga prom.</p>
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                ))}
+                                            </>
+                                        )}
+                                    </div>
+                                )}
                             </div>
                         )}
 
