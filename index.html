@@ -845,7 +845,7 @@
         const CHECKS_COMIDA_MIN = 5;
         const CHECKS_COMIDA_AVISO = 60;
         const CHECKS_COMIDA_MAX = 75;
-        const CHECKS_KM_RANGO_FALLBACK = 0.5;
+        const CHECKS_KM_MAX = 0.45;
 
         const CHECK_STATUS = {
             OK: { key: 'OK', label: 'Correcto', chip: 'bg-green-100 text-green-700 border-green-200' },
@@ -905,10 +905,10 @@
             return `${String(h).padStart(2, '0')}:${String(mi).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
         };
 
+        // Distancia correcta: 0.45 km o menos. Sin km legible se usa el texto de rango del sistema.
         const checksFueraRango = (rangoTxt, km) => {
-            const r = normalizeName(String(rangoTxt || ''));
-            if (r) return r.includes('FUERA');
-            return km !== null && km > CHECKS_KM_RANGO_FALLBACK;
+            if (km !== null) return km > CHECKS_KM_MAX;
+            return normalizeName(String(rangoTxt || '')).includes('FUERA');
         };
 
         /** Clasifica un día (1 o más registros del mismo empleado y fecha). */
@@ -7386,7 +7386,7 @@
                                 <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border">
                                     <p className="text-[8px] font-black text-gray-400 uppercase mb-2">Reglas de check</p>
                                     <ul className="text-[10px] font-bold text-gray-600 space-y-1">
-                                        <li>Distancia: entrada o salida fuera de rango.</li>
+                                        <li>Distancia: entrada y salida a {CHECKS_KM_MAX} km o menos.</li>
                                         <li>Tiempo: mínimo {CHECKS_MIN_TIEMPO} min en ubicación.</li>
                                         <li>Comida: entre {CHECKS_COMIDA_MIN} y {CHECKS_COMIDA_MAX} min; si pasa de {CHECKS_COMIDA_AVISO} min es correcto pero se pasó de comida.</li>
                                     </ul>
