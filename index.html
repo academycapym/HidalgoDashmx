@@ -1007,9 +1007,10 @@
                 const u = (users[code] = users[code] || {
                     code, name: String(row[c.NOM] ?? '').trim() || code, rol: String(row[c.ROL] ?? '').trim(),
                     supervisor: String(row[c.SUP] ?? '').trim() || 'Sin supervisor',
-                    total: 0, productos: {}, equipos: 0, recargaTotal: 0, recargaCount: 0
+                    total: 0, productos: {}, equipos: 0, recargaTotal: 0, recargaCount: 0, dias: {}
                 });
                 u.total++;
+                u.dias[fecha.key] = (u.dias[fecha.key] || 0) + 1;
                 u.productos[producto] = (u.productos[producto] || 0) + 1;
                 if (esTemm) u.equipos++;
                 if (monto !== null) { u.recargaTotal += monto; u.recargaCount++; }
@@ -1022,6 +1023,53 @@
             const list = Object.values(users).map(u => ({ ...u, recargaProm: u.recargaCount ? u.recargaTotal / u.recargaCount : 0 }))
                 .sort((a, b) => b.total - a.total || a.name.localeCompare(b.name, 'es'));
             return { users: list, index, desde, hasta, total };
+        };
+
+        /** Fechas 'YYYY-MM-DD' entre dos fechas, ambas incluidas. */
+        const checksDateRange = (desde, hasta) => {
+            const out = [];
+            if (!desde || !hasta) return out;
+            const end = Date.parse(`${hasta}T00:00:00Z`);
+            for (let t = Date.parse(`${desde}T00:00:00Z`); t <= end && out.length < 62; t += 86400000) out.push(new Date(t).toISOString().slice(0, 10));
+            return out;
+        };
+
+        /**
+         * Ventas por usuario con evaluación de días en 0 ventas.
+         * Con reporte de checks, solo se evalúan los días en que el promotor checó (y se agregan los que no vendieron nada).
+         * Sin checks, se evalúan todos los días del rango del archivo de ventas.
+         */
+        const buildVentasUsuariosEval = (ventas, checks) => {
+            const rango = checksDateRange(ventas.desde, ventas.hasta);
+            const trabajados = {};
+            const rosterChecks = [];
+            if (checks) checks.sups.forEach(g => g.promos.forEach(p => {
+                trabajados[p.emp.toUpperCase()] = new Set(p.dias.map(d => d.dateKey));
+                rosterChecks.push({ p, sup: g.name });
+            }));
+            const supVentas = Array.from(new Set(ventas.users.map(u => u.supervisor)));
+            const mapSup = (name) => {
+                const n = normalizeName(name);
+                return supVentas.find(sv => normalizeName(sv).startsWith(n) || n.startsWith(normalizeName(sv))) || name;
+            };
+            const evaluar = (u) => {
+                const set = checks ? trabajados[u.code] : null;
+                const diasEval = rango.map(k => ({
+                    dateKey: k, letra: CHECKS_DIAS_INICIAL[checksWeekInfo(k).dow], dia: Number(k.slice(8)),
+                    ventas: u.dias[k] || 0, evaluado: checks ? !!(set && set.has(k)) : true
+                }));
+                return { ...u, diasEval, diasCero: diasEval.filter(d => d.evaluado && d.ventas === 0).length };
+            };
+            const users = ventas.users.map(evaluar);
+            if (checks) {
+                const existentes = new Set(ventas.users.map(u => u.code));
+                rosterChecks.forEach(({ p, sup }) => {
+                    const code = p.emp.toUpperCase();
+                    if (existentes.has(code)) return;
+                    users.push(evaluar({ code, name: p.name, rol: p.rol, supervisor: mapSup(sup), total: 0, productos: {}, equipos: 0, recargaTotal: 0, recargaCount: 0, recargaProm: 0, dias: {} }));
+                });
+            }
+            return users.sort((a, b) => b.total - a.total || a.name.localeCompare(b.name, 'es'));
         };
 
         /** rows: matriz de checks. salesIndex (opcional): { 'USUARIO|YYYY-MM-DD': ventas } para salvar días incorrectos. */
@@ -1108,6 +1156,60 @@
             }).filter(Boolean);
             return { sups, totalDias: sups.reduce((a, g) => a + g.total, 0), pagoTotal: sups.reduce((a, g) => a + g.pago, 0) };
         };
+        /* ========== BITÁCORA (llamadas y créditos nuevos) ========== */
+        const BITACORA_MIN_TIENDA_DIA = 20;
+        const BITACORA_TIPOS = { GESTION: 'Gestión telefónica', CREDITO: 'Trámite de crédito nuevo' };
+        const bitacoraPad = (n) => String(n).padStart(2, '0');
+        const bitacoraHoy = () => { const d = new Date(); return `${d.getFullYear()}-${bitacoraPad(d.getMonth() + 1)}-${bitacoraPad(d.getDate())}`; };
+        const bitacoraAhora = () => { const d = new Date(); return `${bitacoraPad(d.getHours())}:${bitacoraPad(d.getMinutes())}`; };
+        const bitacoraFechaLabel = (key) => { const w = checksWeekInfo(key); return `${CHECKS_DIAS_NOMBRE[w.dow]} ${Number(key.slice(8))} ${CHECKS_MESES_CORTO[Number(key.slice(5, 7)) - 1]}`; };
+        /* ========== CUESTIONARIOS (encuestas con preguntas propias) ========== */
+        const CUEST_TIPOS = { ESCALA: 'Escala 1 a 5', SINO: 'Sí / No', OPCION: 'Opción múltiple', ABIERTA: 'Respuesta abierta' };
+
+        const cuestNormTipo = (raw, opciones) => {
+            const t = normalizeName(raw);
+            if (t.startsWith('ESCALA') || t.includes('CALIFIC')) return 'ESCALA';
+            if (t.replace(/[^A-Z]/g, '') === 'SINO' || t.includes('SI O NO')) return 'SINO';
+            if (t.startsWith('OPCION') || t.includes('MULTIPLE') || t.includes('SELECC')) return 'OPCION';
+            if (t.startsWith('ABIERTA') || t.startsWith('TEXTO') || t.includes('LIBRE')) return 'ABIERTA';
+            return opciones.length ? 'OPCION' : 'ABIERTA';
+        };
+
+        /** rows: matriz del archivo. A = pregunta, B = tipo (opcional), C = opciones separadas por | (opcional). */
+        const parseCuestionarioRows = (rows) => {
+            const preguntas = [];
+            const errores = [];
+            const start = rows[0] && normalizeName(rows[0][0]).includes('PREGUNTA') ? 1 : 0;
+            rows.slice(start).forEach((row, i) => {
+                const texto = String(row[0] ?? '').trim();
+                if (!texto) return;
+                const opciones = String(row[2] ?? '').split(/[|;\n]/).map(x => x.trim()).filter(Boolean);
+                const tipo = cuestNormTipo(row[1], opciones);
+                if (tipo === 'OPCION' && opciones.length < 2) {
+                    errores.push(`Fila ${i + start + 1}: la opción múltiple necesita al menos 2 opciones en la columna C, separadas por |.`);
+                    return;
+                }
+                preguntas.push({ texto, tipo, opciones: tipo === 'OPCION' ? opciones : [] });
+            });
+            if (!preguntas.length && !errores.length) errores.push('No se encontraron preguntas. Escríbelas en la columna A.');
+            return { preguntas, errores };
+        };
+
+        /** Resultados por pregunta a partir de las respuestas (array de { respuestas: [...] }). */
+        const aggregateCuestionario = (c, resps) => c.preguntas.map((p, i) => {
+            const vals = resps.map(r => (r.respuestas || [])[i]).filter(v => v !== undefined && v !== null && String(v).trim() !== '');
+            if (p.tipo === 'ESCALA') {
+                const nums = vals.map(Number).filter(n => !isNaN(n));
+                const dist = [1, 2, 3, 4, 5].map(n => nums.filter(x => x === n).length);
+                return { ...p, n: nums.length, avg: nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : 0, dist };
+            }
+            if (p.tipo === 'SINO' || p.tipo === 'OPCION') {
+                const opts = p.tipo === 'SINO' ? ['SI', 'NO'] : p.opciones;
+                return { ...p, n: vals.length, conteo: opts.map(o => ({ opcion: o === 'SI' ? 'Sí' : o === 'NO' ? 'No' : o, n: vals.filter(v => v === o).length })) };
+            }
+            return { ...p, n: vals.length, textos: vals.map(String) };
+        });
+        /* ========== FIN CUESTIONARIOS ========== */
         /* ========== FIN CHECKS ========== */
 
         const SESSION_STORAGE_KEY = 'hidalgodash_session_v1';
@@ -2206,6 +2308,28 @@
             const [checksWeekSel, setChecksWeekSel] = useState("");
             const [ventasSearch, setVentasSearch] = useState("");
             const [ventasSupFilter, setVentasSupFilter] = useState("TODOS");
+            const [ventasSoloCeros, setVentasSoloCeros] = useState(false);
+            const [bitacoraTipo, setBitacoraTipo] = useState("");
+            const [bitacoraFecha, setBitacoraFecha] = useState(bitacoraHoy());
+            const [bitacoraHora, setBitacoraHora] = useState(bitacoraAhora());
+            const [bitacoraCliente, setBitacoraCliente] = useState("");
+            const [bitacoraComentarios, setBitacoraComentarios] = useState("");
+            const [bitacoraCompro, setBitacoraCompro] = useState("");
+            const [bitacoraCito, setBitacoraCito] = useState("");
+            const [bitacoraSaving, setBitacoraSaving] = useState(false);
+            const [bitacoraVerFecha, setBitacoraVerFecha] = useState(bitacoraHoy());
+            const [bitacoraRecords, setBitacoraRecords] = useState([]);
+            const [bitacoraOpenStore, setBitacoraOpenStore] = useState({});
+            const [bitacoraMesExport, setBitacoraMesExport] = useState(bitacoraHoy().slice(0, 7));
+            const [bitacoraExporting, setBitacoraExporting] = useState(false);
+            const [cuestionarios, setCuestionarios] = useState([]);
+            const [cuestRespuestas, setCuestRespuestas] = useState([]);
+            const [cuestTitulo, setCuestTitulo] = useState("");
+            const [cuestPreview, setCuestPreview] = useState(null);
+            const [cuestError, setCuestError] = useState("");
+            const [cuestForm, setCuestForm] = useState({});
+            const [cuestSending, setCuestSending] = useState("");
+            const [cuestOpen, setCuestOpen] = useState({});
             const [checksFileName, setChecksFileName] = useState("");
             const [checksError, setChecksError] = useState("");
             const [checksExpanded, setChecksExpanded] = useState({});
@@ -2501,11 +2625,11 @@
             );
 
             // Lee la primera hoja de un xlsx con poca memoria: solo esa hoja y solo el rango con datos reales
-            const readChecksXlsx = (e, onRows) => {
+            const readChecksXlsx = (e, onRows, onError = setChecksError) => {
                 const input = e.target;
                 const file = input.files && input.files[0];
                 if (!file) return;
-                setChecksError("");
+                onError("");
                 const parseSheet = (data, type) => {
                     const wb = XLSX.read(data, { type, sheets: 0 });
                     const ws = wb.Sheets[wb.SheetNames[0]];
@@ -2522,15 +2646,24 @@
                 };
                 const finish = (rows) => {
                     try { onRows(rows, file.name); }
-                    catch (err) { setChecksError(err.message || 'No se pudo leer el archivo.'); }
+                    catch (err) { onError(err.message || 'No se pudo leer el archivo.'); }
                 };
-                const fail = (err) => setChecksError('No se pudo leer el archivo: ' + ((err && err.message) || 'error desconocido') + '. Prueba abrirlo y guardarlo de nuevo como .xlsx.');
+                const fail = (err) => onError('No se pudo leer el archivo: ' + ((err && err.message) || 'error desconocido') + '. Prueba abrirlo y guardarlo de nuevo como .xlsx.');
                 const readBinary = () => {
                     const r2 = new FileReader();
                     r2.onload = (ev) => { let rows; try { rows = parseSheet(ev.target.result, 'binary'); } catch (err) { fail(err); return; } finish(rows); };
                     r2.onerror = () => fail(r2.error);
                     r2.readAsBinaryString(file);
                 };
+                if (/\.csv$/i.test(file.name)) {
+                    // CSV: se lee como texto UTF-8 para conservar acentos
+                    const rc = new FileReader();
+                    rc.onload = (ev) => { let rows; try { rows = parseSheet(ev.target.result, 'string'); } catch (err) { fail(err); return; } finish(rows); };
+                    rc.onerror = () => fail(rc.error);
+                    rc.readAsText(file, 'UTF-8');
+                    setTimeout(() => { try { input.value = ""; } catch (_) { /* ignore */ } }, 1500);
+                    return;
+                }
                 const reader = new FileReader();
                 reader.onload = (evt) => {
                     let rows;
@@ -2590,24 +2723,41 @@
 
             const checksPagoVisible = useMemo(() => checksVisibleSups.reduce((a, s) => a + s.pago, 0), [checksVisibleSups]);
 
-            const ventasSupervisores = useMemo(() => {
-                if (!ventasReport) return [];
-                return Array.from(new Set(ventasReport.users.map(u => u.supervisor))).sort((a, b) => a.localeCompare(b, 'es'));
-            }, [ventasReport]);
+            const ventasUsuarios = useMemo(
+                () => (ventasReport ? buildVentasUsuariosEval(ventasReport, checksReport) : []),
+                [ventasReport, checksReport]
+            );
 
-            const ventasVisibleUsers = useMemo(() => {
-                if (!ventasReport) return [];
-                let list = ventasReport.users;
+            const ventasSupervisores = useMemo(
+                () => Array.from(new Set(ventasUsuarios.map(u => u.supervisor))).sort((a, b) => a.localeCompare(b, 'es')),
+                [ventasUsuarios]
+            );
+
+            const ventasScopeUsers = useMemo(() => {
+                let list = ventasUsuarios;
                 if (userRole === "SUPERVISOR") {
                     const uid = normalizeName(userId);
                     list = uid ? list.filter(u => normalizeName(u.supervisor).includes(uid)) : [];
                 } else if (ventasSupFilter !== 'TODOS') {
                     list = list.filter(u => u.supervisor === ventasSupFilter);
                 }
+                return list;
+            }, [ventasUsuarios, userRole, userId, ventasSupFilter]);
+
+            const ventasVisibleUsers = useMemo(() => {
+                let list = ventasScopeUsers;
                 const q = normalizeName(ventasSearch);
                 if (q) list = list.filter(u => normalizeName(u.name).includes(q) || u.code.includes(q));
+                if (ventasSoloCeros) list = list.filter(u => u.diasCero > 0);
                 return list;
-            }, [ventasReport, userRole, userId, ventasSupFilter, ventasSearch]);
+            }, [ventasScopeUsers, ventasSearch, ventasSoloCeros]);
+
+            // Resumen de promotores con al menos un día en 0 ventas (sobre el alcance del rol/supervisor)
+            const ventasCerosResumen = useMemo(() => ({
+                promotores: ventasScopeUsers.filter(u => u.diasCero > 0).length,
+                evaluados: ventasScopeUsers.filter(u => u.diasEval.some(d => d.evaluado)).length,
+                dias: ventasScopeUsers.reduce((a, u) => a + u.diasCero, 0)
+            }), [ventasScopeUsers]);
 
             const ventasTotales = useMemo(() => {
                 const t = { ventas: 0, equipos: 0, recargaTotal: 0, recargaCount: 0, productos: {} };
@@ -3425,6 +3575,534 @@
                 } catch(error) { console.error("Listeners", error); }
                 return () => unsubs.forEach(u => u());
             }, [userAuth, carpetaMesSeleccionado, cuotasMesOperacion]);
+
+            // CUESTIONARIOS: preguntas propias que sube el líder; el promotor contesta y el supervisor ve el avance
+            const cuestActivo = activeTab === 'PORTAL' && subTabPortal === 'CUESTIONARIOS';
+
+            useEffect(() => {
+                if (!userAuth || !db || !cuestActivo) return;
+                const unsubs = [];
+                unsubs.push(getDbPath("cuestionarios").onSnapshot(
+                    snap => setCuestionarios(snap.docs.map(d => ({ ...d.data(), id: d.id })).sort((a, b) => (b.creado?.seconds || 0) - (a.creado?.seconds || 0))),
+                    err => console.warn("cuestionarios:", err.message)
+                ));
+                let qr = getDbPath("cuestionarios_respuestas");
+                if (userRole === 'PROMOTOR') {
+                    if (activePromotorProfile) qr = qr.where("promotorId", "==", activePromotorProfile.id);
+                    else qr = null;
+                }
+                if (qr) {
+                    unsubs.push(qr.onSnapshot(
+                        snap => setCuestRespuestas(snap.docs.map(d => ({ ...d.data(), id: d.id }))),
+                        err => console.warn("cuestionarios_respuestas:", err.message)
+                    ));
+                } else setCuestRespuestas([]);
+                return () => unsubs.forEach(u => u());
+            }, [userAuth, cuestActivo, userRole, activePromotorProfile]);
+
+            // Promotores activos dentro del alcance del rol (el supervisor solo ve a los suyos)
+            const cuestRosterScope = useMemo(() => {
+                let list = rosters.filter(r => isRosterActivo(r) && ((r.rol || 'PROMOTOR') === 'PROMOTOR' || r.rol === 'MULTITIENDA'));
+                if (userRole === 'SUPERVISOR') {
+                    const uid = String(userId || '').toUpperCase();
+                    list = list.filter(r => r.supervisor && String(r.supervisor).toUpperCase().includes(uid));
+                }
+                return list;
+            }, [rosters, userRole, userId]);
+
+            const cuestResumen = (c) => {
+                const resps = cuestRespuestas.filter(r => r.cuestionarioId === c.id);
+                const ids = new Set(resps.map(r => r.promotorId));
+                return {
+                    resps,
+                    contestaron: cuestRosterScope.filter(r => ids.has(r.id)),
+                    pendientes: cuestRosterScope.filter(r => !ids.has(r.id)),
+                    total: cuestRosterScope.length
+                };
+            };
+
+            const handleCuestionarioFile = (e) => readChecksXlsx(e, (rows, fileName) => {
+                const { preguntas, errores } = parseCuestionarioRows(rows);
+                if (errores.length) throw new Error(errores.slice(0, 3).join(' '));
+                setCuestPreview({ preguntas, fileName });
+                if (!cuestTitulo.trim()) setCuestTitulo(fileName.replace(/\.[^.]+$/, ''));
+                setCuestError("");
+            }, setCuestError);
+
+            const downloadCuestionarioPlantilla = () => {
+                const rows = [
+                    { "Pregunta": "¿Qué tan satisfecho estás con el apoyo de tu supervisor?", "Tipo": "ESCALA", "Opciones": "" },
+                    { "Pregunta": "¿Recibes tu material de trabajo a tiempo?", "Tipo": "SINO", "Opciones": "" },
+                    { "Pregunta": "¿Qué horario prefieres para las capacitaciones?", "Tipo": "OPCION", "Opciones": "Mañana | Tarde | Fin de semana" },
+                    { "Pregunta": "¿Qué mejorarías de tu tienda?", "Tipo": "ABIERTA", "Opciones": "" }
+                ];
+                const wb = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), "Preguntas");
+                XLSX.writeFile(wb, "Plantilla_Cuestionario.xlsx");
+            };
+
+            const publishCuestionario = async () => {
+                if (!db || !cuestPreview) return;
+                const titulo = cuestTitulo.trim();
+                if (!titulo) return alert("Ponle un título al cuestionario.");
+                try {
+                    await getDbPath("cuestionarios").add({
+                        titulo, preguntas: cuestPreview.preguntas, activa: true,
+                        creadoPor: String(userId || ''), creado: firebase.firestore.FieldValue.serverTimestamp()
+                    });
+                    setCuestPreview(null); setCuestTitulo(""); setCuestError("");
+                    alert("Cuestionario publicado. Los promotores ya pueden contestarlo.");
+                } catch (e) { alert("Error al publicar: " + e.message); }
+            };
+
+            const toggleCuestionario = async (c) => {
+                try { await getDbPath("cuestionarios").doc(c.id).update({ activa: !c.activa }); } catch (e) { alert("Error: " + e.message); }
+            };
+
+            const deleteCuestionario = async (c) => {
+                if (!window.confirm(`¿Borrar "${c.titulo}" y todas sus respuestas?`)) return;
+                try {
+                    const snap = await getDbPath("cuestionarios_respuestas").where("cuestionarioId", "==", c.id).get();
+                    await Promise.all(snap.docs.map(d => d.ref.delete()));
+                    await getDbPath("cuestionarios").doc(c.id).delete();
+                } catch (e) { alert("No se pudo borrar: " + e.message); }
+            };
+
+            const setCuestAnswer = (cuestId, idx, val) => setCuestForm(prev => ({ ...prev, [cuestId]: { ...(prev[cuestId] || {}), [idx]: val } }));
+
+            const submitCuestionario = async (c) => {
+                if (!db) return;
+                if (!canPromotorInteract) return alert("Necesitas un perfil ACTIVO en el roster para contestar.");
+                const form = cuestForm[c.id] || {};
+                const falta = c.preguntas.findIndex((p, i) => form[i] === undefined || String(form[i]).trim() === '');
+                if (falta !== -1) return alert(`Falta contestar la pregunta ${falta + 1}.`);
+                setCuestSending(c.id);
+                try {
+                    const ref = getDbPath("cuestionarios_respuestas").doc(`${c.id}_${activePromotorProfile.id}`);
+                    const ya = await ref.get();
+                    if (ya.exists) return alert("Este perfil ya contestó este cuestionario.");
+                    await ref.set({
+                        cuestionarioId: c.id,
+                        promotorId: activePromotorProfile.id,
+                        promotor: activePromotorProfile.nombre || '',
+                        idpdv: cleanIdPdv(activePromotorProfile.idpdv),
+                        supervisor: activePromotorProfile.supervisor || '',
+                        respuestas: c.preguntas.map((p, i) => form[i]),
+                        fecha: firebase.firestore.FieldValue.serverTimestamp()
+                    });
+                    setCuestForm(prev => { const n = { ...prev }; delete n[c.id]; return n; });
+                    alert("¡Gracias! Tus respuestas se enviaron.");
+                } catch (e) { alert("Error al enviar: " + e.message); }
+                finally { setCuestSending(""); }
+            };
+
+            const downloadCuestionarioExcel = (c) => {
+                const { resps } = cuestResumen(c);
+                if (!resps.length) return alert("Aún no hay respuestas.");
+                const rows = resps.map(r => {
+                    const row = {
+                        "Promotor": r.promotor || '', "IDPDV": r.idpdv || '', "Tienda": r.idpdv ? getStoreName(r.idpdv) : '',
+                        "Supervisor": r.supervisor || '', "Fecha": r.fecha?.toDate ? r.fecha.toDate().toLocaleString() : ''
+                    };
+                    c.preguntas.forEach((p, i) => {
+                        const v = (r.respuestas || [])[i];
+                        row[`${i + 1}. ${p.texto}`] = v === 'SI' ? 'Sí' : v === 'NO' ? 'No' : (v ?? '');
+                    });
+                    return row;
+                });
+                const wb = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), "Respuestas");
+                XLSX.writeFile(wb, `Cuestionario_${c.titulo.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`);
+            };
+
+            const renderCuestionarioPregunta = (c, p, i) => {
+                const val = (cuestForm[c.id] || {})[i];
+                const btn = (active) => `p-3 rounded-xl font-black text-[10px] uppercase border text-left ${active ? 'bg-movistar-blue text-white border-movistar-blue' : 'bg-gray-50 text-gray-600'}`;
+                return (
+                    <div key={i} className="border-b border-gray-100 pb-4">
+                        <p className="text-[10px] font-black text-movistar-dark uppercase mb-3">{i + 1}. {p.texto}</p>
+                        {p.tipo === 'ESCALA' && (
+                            <div className="flex gap-2">
+                                {[1, 2, 3, 4, 5].map(n => (
+                                    <button key={n} type="button" onClick={() => setCuestAnswer(c.id, i, n)} className={`flex-1 py-2 rounded-xl font-black border ${val === n ? 'bg-movistar-blue text-white border-movistar-blue' : 'bg-gray-50 text-gray-400'}`}>{n}</button>
+                                ))}
+                            </div>
+                        )}
+                        {p.tipo === 'SINO' && (
+                            <div className="grid grid-cols-2 gap-2">
+                                <button type="button" onClick={() => setCuestAnswer(c.id, i, 'SI')} className={`${btn(val === 'SI')} text-center`}>Sí</button>
+                                <button type="button" onClick={() => setCuestAnswer(c.id, i, 'NO')} className={`${btn(val === 'NO')} text-center`}>No</button>
+                            </div>
+                        )}
+                        {p.tipo === 'OPCION' && (
+                            <div className="space-y-2">
+                                {p.opciones.map(o => (
+                                    <button key={o} type="button" onClick={() => setCuestAnswer(c.id, i, o)} className={`${btn(val === o)} w-full`}>{o}</button>
+                                ))}
+                            </div>
+                        )}
+                        {p.tipo === 'ABIERTA' && (
+                            <textarea rows={3} value={val || ''} onChange={e => setCuestAnswer(c.id, i, e.target.value)} placeholder="Escribe tu respuesta..." className="w-full bg-gray-50 border p-3 rounded-xl font-medium text-[11px] outline-none" />
+                        )}
+                    </div>
+                );
+            };
+
+            const renderCuestionarioResultados = (c, resps) => (
+                <div className="space-y-3 mt-3">
+                    {aggregateCuestionario(c, resps).map((p, i) => (
+                        <div key={i} className="rounded-xl border p-3 bg-gray-50">
+                            <p className="text-[10px] font-black text-movistar-dark uppercase">{i + 1}. {p.texto}</p>
+                            <p className="text-[8px] font-bold text-gray-400 uppercase mb-2">{CUEST_TIPOS[p.tipo]} · {p.n} respuestas</p>
+                            {p.tipo === 'ESCALA' && (
+                                <div>
+                                    <p className="font-black text-xl text-movistar-blue">{p.avg.toFixed(2)} <span className="text-xs text-gray-400">/ 5</span></p>
+                                    <div className="flex gap-1 mt-1">{p.dist.map((n, k) => <span key={k} className="flex-1 text-center text-[9px] font-black bg-white border rounded-lg py-1">{k + 1}: {n}</span>)}</div>
+                                </div>
+                            )}
+                            {(p.tipo === 'SINO' || p.tipo === 'OPCION') && (
+                                <div className="space-y-1">
+                                    {p.conteo.map(o => (
+                                        <div key={o.opcion} className="flex items-center gap-2">
+                                            <div className="flex-1 h-5 bg-white border rounded-lg overflow-hidden relative">
+                                                <div className="h-full bg-blue-100" style={{ width: `${p.n ? Math.round((o.n / p.n) * 100) : 0}%` }}></div>
+                                                <span className="absolute inset-0 px-2 flex items-center text-[9px] font-black text-movistar-dark truncate">{o.opcion}</span>
+                                            </div>
+                                            <span className="text-[10px] font-black text-gray-600 w-8 text-right">{o.n}</span>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                            {p.tipo === 'ABIERTA' && (
+                                <ul className="space-y-1 max-h-40 overflow-y-auto">
+                                    {p.textos.map((t, k) => <li key={k} className="text-[10px] font-medium text-gray-600 bg-white border rounded-lg p-2">{t}</li>)}
+                                    {!p.textos.length && <li className="text-[10px] font-bold text-gray-400">Sin respuestas.</li>}
+                                </ul>
+                            )}
+                        </div>
+                    ))}
+                </div>
+            );
+
+            const renderCuestionarios = () => {
+                const esLider = userRole === 'ADMIN';
+                const visibles = userRole === 'PROMOTOR'
+                    ? cuestionarios.filter(c => c.activa || cuestRespuestas.some(r => r.cuestionarioId === c.id))
+                    : cuestionarios;
+                return (
+                    <div className="space-y-4">
+                        <div className="cap-hero">
+                            <h2 className="font-black text-lg italic uppercase">Cuestionarios</h2>
+                            <p className="text-[9px] font-bold text-gray-400 mt-1">
+                                {esLider ? 'Sube tus preguntas, los promotores contestan y aquí ves el avance.' : userRole === 'SUPERVISOR' ? 'Avance de tus promotores en cada cuestionario.' : 'Contesta los cuestionarios activos.'}
+                            </p>
+                        </div>
+
+                        {esLider && (
+                            <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border space-y-3">
+                                <p className="text-[8px] font-black text-gray-400 uppercase">Subir preguntas</p>
+                                <p className="text-[10px] font-bold text-gray-500">Excel o CSV: columna A = pregunta, B = tipo (ESCALA, SINO, OPCION o ABIERTA), C = opciones separadas por | (solo para OPCION). Sin tipo, se toma OPCION si hay opciones y ABIERTA si no.</p>
+                                <input type="text" value={cuestTitulo} onChange={e => setCuestTitulo(e.target.value)} placeholder="Título del cuestionario" className="w-full bg-gray-50 border p-3 rounded-xl font-bold text-[11px] outline-none" />
+                                <div className="grid grid-cols-2 gap-2">
+                                    <label className="cap-btn cap-btn--primary text-center cursor-pointer">
+                                        SUBIR ARCHIVO
+                                        <input type="file" className="hidden" accept=".xlsx,.xls,.csv" onChange={handleCuestionarioFile} />
+                                    </label>
+                                    <button type="button" onClick={downloadCuestionarioPlantilla} className="cap-btn cap-btn--dark">PLANTILLA</button>
+                                </div>
+                                {cuestError && <p className="text-[10px] font-bold text-movistar-red">{cuestError}</p>}
+                                {cuestPreview && (
+                                    <div className="border rounded-xl p-3 bg-gray-50 animate-pop">
+                                        <p className="text-[9px] font-black text-movistar-dark uppercase">{cuestPreview.preguntas.length} preguntas leídas de {cuestPreview.fileName}</p>
+                                        <ol className="mt-2 space-y-1 max-h-48 overflow-y-auto">
+                                            {cuestPreview.preguntas.map((p, i) => (
+                                                <li key={i} className="text-[10px] font-medium text-gray-600"><span className="font-black text-movistar-blue">{i + 1}.</span> {p.texto} <span className="text-[8px] font-black text-gray-400 uppercase">· {CUEST_TIPOS[p.tipo]}{p.tipo === 'OPCION' ? ` (${p.opciones.length})` : ''}</span></li>
+                                            ))}
+                                        </ol>
+                                        <button type="button" onClick={publishCuestionario} className="cap-btn cap-btn--success w-full mt-3">PUBLICAR CUESTIONARIO</button>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {visibles.length === 0 && (
+                            <div className="bg-white p-8 rounded-[1.5rem] shadow-sm border text-center">
+                                <p className="text-[11px] font-black text-gray-500 uppercase">{userRole === 'PROMOTOR' ? 'No hay cuestionarios activos por ahora' : 'Aún no hay cuestionarios'}</p>
+                            </div>
+                        )}
+
+                        {userRole === 'PROMOTOR' && visibles.map(c => {
+                            const hecho = cuestRespuestas.some(r => r.cuestionarioId === c.id);
+                            return (
+                                <div key={c.id} className="bg-white p-4 rounded-[1.5rem] shadow-sm border">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <p className="font-black text-sm text-movistar-dark uppercase">{c.titulo}</p>
+                                        <span className="text-[8px] font-black uppercase px-2 py-1 rounded-full border bg-gray-50 text-gray-500">{c.preguntas.length} preguntas</span>
+                                    </div>
+                                    {hecho ? (
+                                        <p className="text-[10px] font-black text-green-600 uppercase mt-3">✓ Ya contestaste este cuestionario</p>
+                                    ) : !canPromotorInteract ? (
+                                        <p className="text-[10px] font-bold text-amber-700 mt-3">Necesitas un perfil activo en el roster para contestar.</p>
+                                    ) : (
+                                        <div className="mt-4 space-y-4">
+                                            {c.preguntas.map((p, i) => renderCuestionarioPregunta(c, p, i))}
+                                            <button type="button" onClick={() => submitCuestionario(c)} disabled={cuestSending === c.id} className="cap-btn cap-btn--primary w-full">{cuestSending === c.id ? 'ENVIANDO...' : 'ENVIAR RESPUESTAS'}</button>
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })}
+
+                        {userRole !== 'PROMOTOR' && visibles.map(c => {
+                            const r = cuestResumen(c);
+                            const pct = r.total ? Math.round((r.contestaron.length / r.total) * 100) : 0;
+                            const porSup = {};
+                            if (esLider) cuestRosterScope.forEach(x => {
+                                const k = x.supervisor || 'SIN SUPERVISOR';
+                                const t = (porSup[k] = porSup[k] || { total: 0, ok: 0 });
+                                t.total++;
+                                if (r.contestaron.some(y => y.id === x.id)) t.ok++;
+                            });
+                            return (
+                                <div key={c.id} className="bg-white p-4 rounded-[1.5rem] shadow-sm border">
+                                    <div className="flex items-start justify-between gap-3">
+                                        <div className="min-w-0">
+                                            <p className="font-black text-sm text-movistar-dark uppercase">{c.titulo}</p>
+                                            <p className="text-[8px] font-bold text-gray-400 uppercase">{c.preguntas.length} preguntas · {c.activa ? 'Activo' : 'Cerrado'}</p>
+                                        </div>
+                                        <div className="text-right shrink-0">
+                                            <p className={`font-black text-2xl leading-none ${pct >= 100 ? 'text-green-600' : 'text-movistar-blue'}`}>{r.contestaron.length}<span className="text-xs text-gray-400">/{r.total}</span></p>
+                                            <p className="text-[8px] font-black text-gray-400 uppercase mt-1">contestaron · {pct}%</p>
+                                        </div>
+                                    </div>
+                                    <div className="h-2 bg-gray-100 rounded-full mt-3 overflow-hidden">
+                                        <div className={`h-full rounded-full ${pct >= 100 ? 'bg-green-500' : 'bg-movistar-blue'}`} style={{ width: `${pct}%` }}></div>
+                                    </div>
+
+                                    {esLider && Object.keys(porSup).length > 0 && (
+                                        <div className="mt-3 space-y-1">
+                                            {Object.entries(porSup).sort((a, b) => a[0].localeCompare(b[0], 'es')).map(([sup, t]) => (
+                                                <div key={sup} className="flex items-center justify-between text-[10px] font-bold text-gray-600">
+                                                    <span className="truncate pr-2">{sup}</span>
+                                                    <span className="font-black text-movistar-blue shrink-0">{t.ok}/{t.total}</span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+
+                                    <div className="flex flex-wrap gap-2 mt-3">
+                                        <button type="button" onClick={() => setCuestOpen(p => ({ ...p, [`pend:${c.id}`]: !p[`pend:${c.id}`] }))} className="text-[9px] font-black uppercase px-3 py-2 rounded-xl border bg-orange-50 text-orange-600 border-orange-200">Pendientes ({r.pendientes.length})</button>
+                                        <button type="button" onClick={() => setCuestOpen(p => ({ ...p, [`ok:${c.id}`]: !p[`ok:${c.id}`] }))} className="text-[9px] font-black uppercase px-3 py-2 rounded-xl border bg-green-50 text-green-700 border-green-200">Contestaron ({r.contestaron.length})</button>
+                                        {esLider && <button type="button" onClick={() => setCuestOpen(p => ({ ...p, [`res:${c.id}`]: !p[`res:${c.id}`] }))} className="text-[9px] font-black uppercase px-3 py-2 rounded-xl border bg-blue-50 text-movistar-blue border-blue-200">Resultados</button>}
+                                    </div>
+
+                                    {cuestOpen[`pend:${c.id}`] && (
+                                        <ul className="mt-3 space-y-1">
+                                            {r.pendientes.map(x => <li key={x.id} className="text-[10px] font-bold text-orange-700 bg-orange-50 rounded-lg px-2 py-1">{x.nombre}{x.supervisor ? ` · ${x.supervisor}` : ''}</li>)}
+                                            {!r.pendientes.length && <li className="text-[10px] font-bold text-green-600">Todos contestaron.</li>}
+                                        </ul>
+                                    )}
+                                    {cuestOpen[`ok:${c.id}`] && (
+                                        <ul className="mt-3 space-y-1">
+                                            {r.contestaron.map(x => <li key={x.id} className="text-[10px] font-bold text-green-700 bg-green-50 rounded-lg px-2 py-1">{x.nombre}</li>)}
+                                            {!r.contestaron.length && <li className="text-[10px] font-bold text-gray-400">Nadie ha contestado aún.</li>}
+                                        </ul>
+                                    )}
+                                    {esLider && cuestOpen[`res:${c.id}`] && (
+                                        <div>
+                                            <button type="button" onClick={() => downloadCuestionarioExcel(c)} className="cap-btn cap-btn--success w-full mt-3">📥 DESCARGAR RESPUESTAS EN EXCEL</button>
+                                            {renderCuestionarioResultados(c, r.resps)}
+                                        </div>
+                                    )}
+
+                                    {esLider && (
+                                        <div className="flex gap-2 mt-4 pt-3 border-t">
+                                            <button type="button" onClick={() => toggleCuestionario(c)} className={`flex-1 py-2 rounded-xl font-black text-[9px] uppercase text-white ${c.activa ? 'bg-movistar-red' : 'bg-movistar-green'}`}>{c.activa ? 'Cerrar' : 'Reabrir'}</button>
+                                            <button type="button" onClick={() => deleteCuestionario(c)} className="flex-1 py-2 rounded-xl font-black text-[9px] uppercase bg-gray-100 text-gray-600">Borrar</button>
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
+                );
+            };
+
+            // BITÁCORA: registros del día seleccionado (el promotor solo recibe los de su tienda)
+            const bitacoraStoreId = useMemo(
+                () => (userRole === 'PROMOTOR' ? cleanIdPdv(activePromotorProfile?.idpdv || userId) : ''),
+                [userRole, activePromotorProfile, userId]
+            );
+
+            useEffect(() => {
+                if (!userAuth || !db || activeTab !== 'BITACORA') return;
+                let q = getDbPath("bitacora").where("fecha", "==", bitacoraVerFecha);
+                if (userRole === 'PROMOTOR') {
+                    if (!bitacoraStoreId || bitacoraStoreId === '0') { setBitacoraRecords([]); return; }
+                    q = q.where("idpdv", "==", bitacoraStoreId);
+                }
+                const unsub = q.onSnapshot(
+                    snap => setBitacoraRecords(snap.docs.map(d => ({ ...d.data(), id: d.id })).sort((a, b) => String(b.hora || '').localeCompare(String(a.hora || '')))),
+                    err => console.warn("bitacora:", err.message)
+                );
+                return () => unsub();
+            }, [userAuth, activeTab, userRole, bitacoraVerFecha, bitacoraStoreId]);
+
+            const saveBitacora = async () => {
+                if (!db) return alert("Sin conexión con la base de datos.");
+                if (!canPromotorInteract) return alert("Necesitas un perfil ACTIVO en el roster para registrar en la bitácora.");
+                if (!bitacoraStoreId || bitacoraStoreId === '0') return alert("Tu perfil no tiene tienda asignada. Pide apoyo a tu supervisor.");
+                if (!bitacoraTipo) return alert("Selecciona si fue gestión telefónica o trámite de crédito nuevo.");
+                if (!bitacoraFecha || !bitacoraHora) return alert("Indica el día y la hora.");
+                const cliente = bitacoraCliente.replace(/\D/g, '');
+                if (cliente.length !== 10) return alert("El número del cliente debe tener 10 dígitos.");
+                if (!bitacoraCompro) return alert("Indica si el cliente compró o no.");
+                if (bitacoraCompro === 'NO' && !bitacoraCito) return alert("Indica si lo citaste a tienda o no.");
+                setBitacoraSaving(true);
+                try {
+                    await getDbPath("bitacora").add({
+                        idpdv: bitacoraStoreId,
+                        tienda: getStoreName(bitacoraStoreId),
+                        promotorId: activePromotorProfile.id,
+                        promotor: activePromotorProfile.nombre || '',
+                        supervisor: activePromotorProfile.supervisor || '',
+                        tipo: bitacoraTipo,
+                        fecha: bitacoraFecha,
+                        hora: bitacoraHora,
+                        mes: bitacoraFecha.slice(0, 7),
+                        cliente,
+                        comentarios: bitacoraComentarios.trim(),
+                        compro: bitacoraCompro === 'SI',
+                        cito: bitacoraCompro === 'NO' ? bitacoraCito === 'SI' : null,
+                        creado: firebase.firestore.FieldValue.serverTimestamp()
+                    });
+                    setBitacoraVerFecha(bitacoraFecha);
+                    setBitacoraCliente(""); setBitacoraComentarios(""); setBitacoraCompro(""); setBitacoraCito("");
+                    setBitacoraHora(bitacoraAhora());
+                } catch (e) {
+                    alert("Error al guardar el registro: " + e.message);
+                } finally {
+                    setBitacoraSaving(false);
+                }
+            };
+
+            const deleteBitacora = async (rec) => {
+                if (!window.confirm("¿Borrar este registro de la bitácora?")) return;
+                try { await getDbPath("bitacora").doc(rec.id).delete(); } catch (e) { alert("No se pudo borrar: " + e.message); }
+            };
+
+            // Historial permanente: los registros viven en Firebase y se pueden bajar por mes
+            const downloadBitacoraExcel = async () => {
+                if (!db) return alert("Sin conexión con la base de datos.");
+                if (!bitacoraMesExport) return alert("Selecciona el mes.");
+                setBitacoraExporting(true);
+                try {
+                    let q = getDbPath("bitacora").where("mes", "==", bitacoraMesExport);
+                    if (userRole === 'PROMOTOR') {
+                        if (!bitacoraStoreId || bitacoraStoreId === '0') return alert("Tu perfil no tiene tienda asignada.");
+                        q = q.where("idpdv", "==", bitacoraStoreId);
+                    }
+                    const snap = await q.get();
+                    let recs = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+                    if (userRole === 'SUPERVISOR') {
+                        const ids = new Set((opCatalogBase || []).map(d => cleanIdPdv(d.id)));
+                        recs = recs.filter(r => ids.has(cleanIdPdv(r.idpdv)));
+                    }
+                    if (!recs.length) return alert(`No hay registros de bitácora en ${bitacoraMesExport}.`);
+                    recs.sort((a, b) => `${a.fecha} ${a.hora}`.localeCompare(`${b.fecha} ${b.hora}`));
+                    const rows = recs.map(r => ({
+                        "Fecha": r.fecha, "Hora": r.hora, "IDPDV": r.idpdv, "Tienda": r.tienda || getStoreName(r.idpdv),
+                        "Promotor": r.promotor || '', "Supervisor": r.supervisor || '',
+                        "Tipo": r.tipo === 'CREDITO' ? BITACORA_TIPOS.CREDITO : BITACORA_TIPOS.GESTION,
+                        "Número cliente": r.cliente, "Compró": r.compro ? 'Sí' : 'No',
+                        "Citado a tienda": r.compro ? '' : (r.cito ? 'Sí' : 'No'),
+                        "Comentarios": r.comentarios || ''
+                    }));
+                    const porDia = {};
+                    recs.forEach(r => {
+                        const k = `${cleanIdPdv(r.idpdv)}|${r.fecha}`;
+                        const t = (porDia[k] = porDia[k] || { "IDPDV": cleanIdPdv(r.idpdv), "Tienda": r.tienda || getStoreName(r.idpdv), "Fecha": r.fecha, "Registros": 0, "Compraron": 0, "No compraron": 0, "Citados": 0 });
+                        t["Registros"]++;
+                        if (r.compro) t["Compraron"]++; else { t["No compraron"]++; if (r.cito) t["Citados"]++; }
+                    });
+                    const resumen = Object.values(porDia)
+                        .map(t => ({ ...t, "Mínimo": BITACORA_MIN_TIENDA_DIA, "Cumple": t["Registros"] >= BITACORA_MIN_TIENDA_DIA ? 'Sí' : 'No' }))
+                        .sort((a, b) => String(a["Tienda"]).localeCompare(String(b["Tienda"]), 'es') || a["Fecha"].localeCompare(b["Fecha"]));
+                    const wb = XLSX.utils.book_new();
+                    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), "Bitacora");
+                    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(resumen), "Resumen por tienda y dia");
+                    XLSX.writeFile(wb, `Bitacora_${bitacoraMesExport}.xlsx`);
+                } catch (e) {
+                    alert("Error al descargar la bitácora: " + e.message);
+                } finally {
+                    setBitacoraExporting(false);
+                }
+            };
+
+            const bitacoraPorTienda = useMemo(() => {
+                const map = {};
+                bitacoraRecords.forEach(r => {
+                    const k = cleanIdPdv(r.idpdv);
+                    const t = (map[k] = map[k] || { count: 0, compraron: 0, noCompraron: 0, citados: 0, records: [] });
+                    t.count++;
+                    if (r.compro) t.compraron++; else { t.noCompraron++; if (r.cito) t.citados++; }
+                    t.records.push(r);
+                });
+                return map;
+            }, [bitacoraRecords]);
+
+            // Supervisores y líderes: todas las tiendas de su alcance con su avance contra el mínimo del día
+            const bitacoraTiendasRows = useMemo(() => {
+                if (userRole === 'PROMOTOR') return [];
+                const vacio = { count: 0, compraron: 0, noCompraron: 0, citados: 0, records: [] };
+                const rows = [];
+                const vistos = new Set();
+                (opCatalogBase || []).forEach(d => {
+                    const id = cleanIdPdv(d.id);
+                    if (!id || vistos.has(id)) return;
+                    vistos.add(id);
+                    rows.push({ id, tienda: d.tienda || getStoreName(id), ...(bitacoraPorTienda[id] || vacio) });
+                });
+                if (userRole === 'ADMIN') {
+                    Object.keys(bitacoraPorTienda).forEach(id => {
+                        if (!vistos.has(id)) rows.push({ id, tienda: bitacoraPorTienda[id].records[0]?.tienda || getStoreName(id), ...bitacoraPorTienda[id] });
+                    });
+                }
+                return rows.sort((a, b) => a.count - b.count || String(a.tienda).localeCompare(String(b.tienda), 'es'));
+            }, [userRole, opCatalogBase, bitacoraPorTienda, dataTEMM]);
+
+            const bitacoraResumen = useMemo(() => {
+                const t = { registros: 0, compraron: 0, noCompraron: 0, citados: 0, cumplen: 0, tiendas: bitacoraTiendasRows.length };
+                bitacoraTiendasRows.forEach(r => {
+                    t.registros += r.count; t.compraron += r.compraron; t.noCompraron += r.noCompraron; t.citados += r.citados;
+                    if (r.count >= BITACORA_MIN_TIENDA_DIA) t.cumplen++;
+                });
+                return t;
+            }, [bitacoraTiendasRows]);
+
+            const bitacoraTiendaPromotor = bitacoraPorTienda[bitacoraStoreId] || { count: 0, compraron: 0, noCompraron: 0, citados: 0, records: [] };
+
+            const renderBitacoraRecord = (r) => {
+                const propio = userRole === 'ADMIN' || (userRole === 'PROMOTOR' && activePromotorProfile && r.promotorId === activePromotorProfile.id);
+                return (
+                    <div key={r.id} className="rounded-xl border p-3 bg-white">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="text-[9px] font-black uppercase px-2 py-1 rounded-full bg-blue-50 text-movistar-blue border border-blue-100">{r.tipo === 'CREDITO' ? BITACORA_TIPOS.CREDITO : BITACORA_TIPOS.GESTION}</span>
+                            <span className="text-[10px] font-black text-gray-500">{r.hora} hrs</span>
+                        </div>
+                        <p className="text-[11px] font-black text-movistar-dark mt-2">📞 {r.cliente}</p>
+                        <p className="text-[9px] font-bold text-gray-400 uppercase mt-0.5">{r.promotor}{r.tienda ? ` · ${r.tienda}` : ''}</p>
+                        {r.comentarios && <p className="text-[10px] font-medium text-gray-600 mt-2 whitespace-pre-wrap">{r.comentarios}</p>}
+                        <div className="flex flex-wrap items-center gap-1 mt-2">
+                            <span className={`text-[8px] font-black uppercase px-2 py-1 rounded-full border ${r.compro ? 'bg-green-100 text-green-700 border-green-200' : 'bg-red-100 text-red-700 border-red-200'}`}>{r.compro ? 'Sí compró' : 'No compró'}</span>
+                            {!r.compro && (
+                                <span className={`text-[8px] font-black uppercase px-2 py-1 rounded-full border ${r.cito ? 'bg-blue-100 text-blue-700 border-blue-200' : 'bg-gray-100 text-gray-600 border-gray-200'}`}>{r.cito ? 'Citado a tienda' : 'No citado'}</span>
+                            )}
+                            {propio && <button type="button" onClick={() => deleteBitacora(r)} className="ml-auto text-[8px] font-black uppercase text-movistar-red">Borrar</button>}
+                        </div>
+                    </div>
+                );
+            };
 
             // MANEJO DE ESTADO LOCAL PARA CARPETA
             useEffect(() => {
@@ -5532,6 +6210,7 @@
                         <button className={`tab-btn ui-lift ${activeTab==='OPERACION'?'tab-active':''}`} onClick={()=>setActiveTab('OPERACION')}>Operación</button>
                         <button className={`tab-btn ui-lift ${activeTab==='ACADEMIA'?'tab-active':''}`} onClick={()=>setActiveTab('ACADEMIA')}>Academia</button>
                         <button className={`tab-btn ui-lift ${activeTab==='EQUIPO'?'tab-active':''}`} onClick={()=>setActiveTab('EQUIPO')}>Equipo</button>
+                        <button className={`tab-btn ui-lift ${activeTab==='BITACORA'?'tab-active':''}`} onClick={()=>setActiveTab('BITACORA')}>Bitácora</button>
                         {esLiderOSupervisor && (
                             <button className={`tab-btn ui-lift ${activeTab==='CHECKS'?'tab-active':''}`} onClick={()=>setActiveTab('CHECKS')}>Checks</button>
                         )}
@@ -7557,6 +8236,203 @@
                             </div>
                         )}
 
+                        {activeTab === 'BITACORA' && (
+                            <div className="space-y-4 animate-pop">
+                                <div className="bg-gradient-to-br from-movistar-dark via-slate-900 to-movistar-blue p-6 sm:p-7 rounded-[2rem] text-white shadow-xl relative overflow-hidden">
+                                    <div className="flex justify-between items-start gap-3">
+                                        <div className="relative z-10 flex-1">
+                                            <h2 className="font-black text-xl italic uppercase">Bitácora</h2>
+                                            <p className="text-[10px] font-bold text-blue-100/80 mt-1">Gestión telefónica y trámites de crédito nuevo · mínimo {BITACORA_MIN_TIENDA_DIA} registros por tienda al día</p>
+                                        </div>
+                                        <div className="text-4xl opacity-60 relative z-10">📒</div>
+                                    </div>
+                                    <div className="mt-4 relative z-10">
+                                        <label className="text-[8px] font-black text-gray-300 uppercase">Día a consultar</label>
+                                        <input
+                                            type="date"
+                                            value={bitacoraVerFecha}
+                                            onChange={e => e.target.value && setBitacoraVerFecha(e.target.value)}
+                                            className="w-full mt-1 bg-white/10 text-white border border-white/20 p-3 rounded-xl font-black text-[11px] outline-none"
+                                        />
+                                        <p className="text-[9px] font-bold text-blue-100/80 uppercase mt-1">{bitacoraFechaLabel(bitacoraVerFecha)}</p>
+                                    </div>
+                                </div>
+
+                                <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border">
+                                    <p className="text-[8px] font-black text-gray-400 uppercase">Historial permanente</p>
+                                    <p className="text-[10px] font-bold text-gray-500 mt-1">Todos los registros quedan guardados por mes y se pueden descargar en Excel (detalle y resumen por tienda y día).</p>
+                                    <div className="flex gap-2 mt-3">
+                                        <input type="month" value={bitacoraMesExport} onChange={e => setBitacoraMesExport(e.target.value)} className="flex-1 min-w-0 bg-gray-50 border p-3 rounded-xl font-bold text-[11px] outline-none" />
+                                        <button type="button" onClick={downloadBitacoraExcel} disabled={bitacoraExporting} className="cap-btn cap-btn--success shrink-0">{bitacoraExporting ? 'DESCARGANDO...' : 'EXCEL DEL MES'}</button>
+                                    </div>
+                                </div>
+
+                                {userRole === 'PROMOTOR' && (
+                                    <>
+                                        <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border">
+                                            <div className="flex items-center justify-between gap-3">
+                                                <div className="min-w-0">
+                                                    <p className="text-[8px] font-black text-gray-400 uppercase">Tu tienda · {bitacoraFechaLabel(bitacoraVerFecha)}</p>
+                                                    <p className="font-black text-sm text-movistar-dark uppercase truncate">{getStoreName(bitacoraStoreId)}</p>
+                                                </div>
+                                                <div className="text-right shrink-0">
+                                                    <p className={`font-black text-2xl leading-none ${bitacoraTiendaPromotor.count >= BITACORA_MIN_TIENDA_DIA ? 'text-green-600' : 'text-movistar-red'}`}>{bitacoraTiendaPromotor.count}<span className="text-xs text-gray-400">/{BITACORA_MIN_TIENDA_DIA}</span></p>
+                                                    <p className="text-[8px] font-black text-gray-400 uppercase mt-1">registros del día</p>
+                                                </div>
+                                            </div>
+                                            <div className="h-2 bg-gray-100 rounded-full mt-3 overflow-hidden">
+                                                <div className={`h-full rounded-full ${bitacoraTiendaPromotor.count >= BITACORA_MIN_TIENDA_DIA ? 'bg-green-500' : 'bg-movistar-red'}`} style={{ width: `${Math.min(100, Math.round((bitacoraTiendaPromotor.count / BITACORA_MIN_TIENDA_DIA) * 100))}%` }}></div>
+                                            </div>
+                                            <p className="text-[9px] font-bold text-gray-500 mt-2">
+                                                {bitacoraTiendaPromotor.count >= BITACORA_MIN_TIENDA_DIA ? 'Meta del día cumplida.' : `Faltan ${BITACORA_MIN_TIENDA_DIA - bitacoraTiendaPromotor.count} registros para el mínimo del día.`}
+                                            </p>
+                                        </div>
+
+                                        {!canPromotorInteract ? (
+                                            <div className="bg-white p-6 rounded-[1.5rem] shadow-sm border text-center">
+                                                <p className="text-[11px] font-black text-gray-500 uppercase">Necesitas un perfil activo en el roster para registrar. Pide apoyo a tu supervisor.</p>
+                                            </div>
+                                        ) : (
+                                            <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border space-y-4">
+                                                <div>
+                                                    <p className="text-[8px] font-black text-gray-400 uppercase mb-2">¿Qué hiciste?</p>
+                                                    <div className="grid grid-cols-2 gap-2">
+                                                        {Object.entries(BITACORA_TIPOS).map(([k, label]) => (
+                                                            <button key={k} type="button" onClick={() => setBitacoraTipo(k)} className={`p-3 rounded-xl font-black text-[10px] uppercase border ${bitacoraTipo === k ? 'bg-movistar-blue text-white border-movistar-blue' : 'bg-gray-50 text-gray-600'}`}>{label}</button>
+                                                        ))}
+                                                    </div>
+                                                </div>
+
+                                                <div className="grid grid-cols-2 gap-2">
+                                                    <div>
+                                                        <label className="text-[8px] font-black text-gray-400 uppercase">Día</label>
+                                                        <input type="date" value={bitacoraFecha} onChange={e => setBitacoraFecha(e.target.value)} className="w-full mt-1 bg-gray-50 border p-3 rounded-xl font-bold text-[11px] outline-none" />
+                                                    </div>
+                                                    <div>
+                                                        <label className="text-[8px] font-black text-gray-400 uppercase">Hora</label>
+                                                        <input type="time" value={bitacoraHora} onChange={e => setBitacoraHora(e.target.value)} className="w-full mt-1 bg-gray-50 border p-3 rounded-xl font-bold text-[11px] outline-none" />
+                                                    </div>
+                                                </div>
+
+                                                <div>
+                                                    <label className="text-[8px] font-black text-gray-400 uppercase">Número del cliente (10 dígitos)</label>
+                                                    <input
+                                                        type="tel"
+                                                        inputMode="numeric"
+                                                        maxLength={10}
+                                                        value={bitacoraCliente}
+                                                        onChange={e => setBitacoraCliente(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                                                        placeholder="7711234567"
+                                                        className="w-full mt-1 bg-gray-50 border p-3 rounded-xl font-bold text-[11px] outline-none"
+                                                    />
+                                                </div>
+
+                                                <div>
+                                                    <label className="text-[8px] font-black text-gray-400 uppercase">Comentarios</label>
+                                                    <textarea
+                                                        rows={3}
+                                                        value={bitacoraComentarios}
+                                                        onChange={e => setBitacoraComentarios(e.target.value)}
+                                                        placeholder="Qué se habló, interés del cliente, siguiente paso..."
+                                                        className="w-full mt-1 bg-gray-50 border p-3 rounded-xl font-medium text-[11px] outline-none"
+                                                    />
+                                                </div>
+
+                                                <div>
+                                                    <p className="text-[8px] font-black text-gray-400 uppercase mb-2">¿El cliente compró?</p>
+                                                    <div className="grid grid-cols-2 gap-2">
+                                                        <button type="button" onClick={() => { setBitacoraCompro('SI'); setBitacoraCito(''); }} className={`p-3 rounded-xl font-black text-[10px] uppercase border ${bitacoraCompro === 'SI' ? 'bg-green-500 text-white border-green-500' : 'bg-gray-50 text-gray-600'}`}>Sí compró</button>
+                                                        <button type="button" onClick={() => setBitacoraCompro('NO')} className={`p-3 rounded-xl font-black text-[10px] uppercase border ${bitacoraCompro === 'NO' ? 'bg-movistar-red text-white border-movistar-red' : 'bg-gray-50 text-gray-600'}`}>No compró</button>
+                                                    </div>
+                                                </div>
+
+                                                {bitacoraCompro === 'NO' && (
+                                                    <div className="animate-pop">
+                                                        <p className="text-[8px] font-black text-gray-400 uppercase mb-2">¿Lo citaste a tienda?</p>
+                                                        <div className="grid grid-cols-2 gap-2">
+                                                            <button type="button" onClick={() => setBitacoraCito('SI')} className={`p-3 rounded-xl font-black text-[10px] uppercase border ${bitacoraCito === 'SI' ? 'bg-movistar-blue text-white border-movistar-blue' : 'bg-gray-50 text-gray-600'}`}>Sí lo cité</button>
+                                                            <button type="button" onClick={() => setBitacoraCito('NO')} className={`p-3 rounded-xl font-black text-[10px] uppercase border ${bitacoraCito === 'NO' ? 'bg-gray-700 text-white border-gray-700' : 'bg-gray-50 text-gray-600'}`}>No lo cité</button>
+                                                        </div>
+                                                    </div>
+                                                )}
+
+                                                <button type="button" onClick={saveBitacora} disabled={bitacoraSaving} className="cap-btn cap-btn--primary w-full">
+                                                    {bitacoraSaving ? 'GUARDANDO...' : 'GUARDAR REGISTRO'}
+                                                </button>
+                                            </div>
+                                        )}
+
+                                        <div className="space-y-2">
+                                            <p className="text-[8px] font-black text-gray-400 uppercase px-1">Registros de tu tienda · {bitacoraFechaLabel(bitacoraVerFecha)}</p>
+                                            {bitacoraRecords.length === 0 && (
+                                                <div className="bg-white p-6 rounded-[1.5rem] shadow-sm border text-center">
+                                                    <p className="text-[11px] font-black text-gray-500 uppercase">Aún no hay registros este día</p>
+                                                </div>
+                                            )}
+                                            {bitacoraRecords.map(renderBitacoraRecord)}
+                                        </div>
+                                    </>
+                                )}
+
+                                {userRole !== 'PROMOTOR' && (
+                                    <>
+                                        <div className="grid grid-cols-2 gap-2">
+                                            <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border text-center">
+                                                <p className="font-black text-2xl text-movistar-blue leading-none">{bitacoraResumen.registros}</p>
+                                                <p className="text-[8px] font-black text-gray-400 uppercase mt-1">Registros</p>
+                                            </div>
+                                            <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border text-center">
+                                                <p className="font-black text-2xl text-green-600 leading-none">{bitacoraResumen.cumplen}<span className="text-xs text-gray-400">/{bitacoraResumen.tiendas}</span></p>
+                                                <p className="text-[8px] font-black text-gray-400 uppercase mt-1">Tiendas con {BITACORA_MIN_TIENDA_DIA}+</p>
+                                            </div>
+                                            <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border text-center">
+                                                <p className="font-black text-xl text-movistar-blue leading-none">{bitacoraResumen.compraron} / {bitacoraResumen.noCompraron}</p>
+                                                <p className="text-[8px] font-black text-gray-400 uppercase mt-1">Compraron / No compraron</p>
+                                            </div>
+                                            <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border text-center">
+                                                <p className="font-black text-xl text-movistar-blue leading-none">{bitacoraResumen.citados}</p>
+                                                <p className="text-[8px] font-black text-gray-400 uppercase mt-1">Citados a tienda</p>
+                                            </div>
+                                        </div>
+
+                                        {bitacoraTiendasRows.length === 0 && (
+                                            <div className="bg-white p-6 rounded-[1.5rem] shadow-sm border text-center">
+                                                <p className="text-[11px] font-black text-gray-500 uppercase">No hay tiendas en tu alcance</p>
+                                            </div>
+                                        )}
+
+                                        {bitacoraTiendasRows.map(t => {
+                                            const ok = t.count >= BITACORA_MIN_TIENDA_DIA;
+                                            const open = !!bitacoraOpenStore[t.id];
+                                            return (
+                                                <div key={t.id} className={`rounded-[1.5rem] shadow-sm border overflow-hidden ${ok ? 'bg-white' : 'bg-red-50 border-red-200'}`}>
+                                                    <button type="button" onClick={() => setBitacoraOpenStore(prev => ({ ...prev, [t.id]: !prev[t.id] }))} className="w-full p-4 flex items-center justify-between gap-3 text-left">
+                                                        <div className="min-w-0">
+                                                            <p className="font-black text-[11px] text-movistar-dark uppercase truncate">{t.tienda}</p>
+                                                            <p className="text-[8px] font-bold text-gray-400 uppercase">{t.id} · {t.compraron} compraron · {t.noCompraron} no · {t.citados} citados</p>
+                                                            <div className="h-1.5 bg-gray-100 rounded-full mt-2 overflow-hidden">
+                                                                <div className={`h-full rounded-full ${ok ? 'bg-green-500' : 'bg-movistar-red'}`} style={{ width: `${Math.min(100, Math.round((t.count / BITACORA_MIN_TIENDA_DIA) * 100))}%` }}></div>
+                                                            </div>
+                                                        </div>
+                                                        <div className="text-right shrink-0">
+                                                            <p className={`font-black text-xl leading-none ${ok ? 'text-green-600' : 'text-movistar-red'}`}>{t.count}<span className="text-[10px] text-gray-400">/{BITACORA_MIN_TIENDA_DIA}</span></p>
+                                                        </div>
+                                                        <span className="text-gray-400 text-[10px]">{open ? '▲' : '▼'}</span>
+                                                    </button>
+                                                    {open && (
+                                                        <div className="px-4 pb-4 space-y-2">
+                                                            {t.records.length === 0 && <p className="text-[10px] font-bold text-gray-500">Sin registros este día.</p>}
+                                                            {t.records.map(renderBitacoraRecord)}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })}
+                                    </>
+                                )}
+                            </div>
+                        )}
+
                         {activeTab === 'CHECKS' && esLiderOSupervisor && (
                             <div className="space-y-4 animate-pop">
                                 <div className="bg-gradient-to-br from-movistar-dark via-slate-900 to-movistar-blue p-6 sm:p-7 rounded-[2rem] text-white shadow-xl relative overflow-hidden">
@@ -7768,6 +8644,28 @@
                                                     )}
                                                 </div>
 
+                                                <div className="bg-orange-50 border border-orange-200 p-4 rounded-[1.5rem]">
+                                                    <div className="flex items-center justify-between gap-3">
+                                                        <div>
+                                                            <p className="text-[8px] font-black text-orange-600 uppercase">Días en 0 ventas</p>
+                                                            <p className="font-black text-2xl text-orange-600 leading-none mt-1">{ventasCerosResumen.promotores}<span className="text-xs text-orange-400"> de {ventasCerosResumen.evaluados} promotores</span></p>
+                                                            <p className="text-[9px] font-bold text-orange-700 mt-1">{ventasCerosResumen.dias} días-persona sin ninguna venta</p>
+                                                        </div>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setVentasSoloCeros(v => !v)}
+                                                            className={`text-[9px] font-black uppercase px-3 py-2 rounded-xl border shrink-0 ${ventasSoloCeros ? 'bg-orange-500 text-white border-orange-500' : 'bg-white text-orange-600 border-orange-300'}`}
+                                                        >
+                                                            {ventasSoloCeros ? 'Ver todos' : 'Solo con 0'}
+                                                        </button>
+                                                    </div>
+                                                    <p className="text-[8px] font-bold text-orange-700/80 mt-2">
+                                                        {checksReport
+                                                            ? 'Se evalúan los días en que el promotor checó. Incluye quienes no vendieron nada.'
+                                                            : 'Sin archivo de checks: se evalúan todos los días del rango (incluye descansos). Sube el de checks para afinarlo.'}
+                                                    </p>
+                                                </div>
+
                                                 <div className="grid grid-cols-2 gap-2">
                                                     <div className="bg-white p-4 rounded-[1.5rem] shadow-sm border text-center">
                                                         <p className="font-black text-2xl text-movistar-blue leading-none">{ventasTotales.ventas}</p>
@@ -7800,7 +8698,7 @@
                                                 )}
 
                                                 {ventasVisibleUsers.map(u => (
-                                                    <div key={u.code} className="bg-white p-4 rounded-[1.5rem] shadow-sm border">
+                                                    <div key={u.code} className={`p-4 rounded-[1.5rem] shadow-sm border ${u.diasCero > 0 ? 'bg-orange-50 border-orange-300' : 'bg-white'}`}>
                                                         <div className="flex items-start justify-between gap-3">
                                                             <div className="min-w-0">
                                                                 <p className="font-black text-sm text-movistar-dark uppercase truncate">{u.name}</p>
@@ -7812,6 +8710,24 @@
                                                                 <p className="text-[8px] font-black text-gray-400 uppercase mt-1">ventas</p>
                                                             </div>
                                                         </div>
+                                                        {u.diasEval.length > 0 && (
+                                                            <div className="mt-3">
+                                                                <div className="flex flex-wrap gap-1">
+                                                                    {u.diasEval.map(d => {
+                                                                        const cls = !d.evaluado ? 'bg-gray-200 text-gray-400' : d.ventas > 0 ? 'bg-green-500 text-white' : 'bg-orange-500 text-white';
+                                                                        return (
+                                                                            <div key={d.dateKey} className="text-center" title={`${d.dateKey}: ${d.ventas} ventas`}>
+                                                                                <p className="text-[7px] font-black text-gray-400 leading-none mb-0.5">{d.letra}{d.dia}</p>
+                                                                                <span className={`w-6 h-6 rounded-md text-[10px] font-black flex items-center justify-center ${cls}`}>{d.ventas}</span>
+                                                                            </div>
+                                                                        );
+                                                                    })}
+                                                                </div>
+                                                                {u.diasCero > 0 && (
+                                                                    <p className="text-[9px] font-black text-orange-600 uppercase mt-2">⚠ {u.diasCero} {u.diasCero === 1 ? 'día' : 'días'} en 0 ventas</p>
+                                                                )}
+                                                            </div>
+                                                        )}
                                                         <div className="flex flex-wrap gap-1 mt-3">
                                                             {ventasProductosOrdenados(u.productos).map(([prod, n]) => (
                                                                 <span key={prod} className="text-[8px] font-black uppercase px-2 py-1 rounded-full border bg-gray-50 text-gray-600">{prod}: {n}</span>
@@ -7845,6 +8761,7 @@
                                 <div className="cap-subnav flex-wrap justify-center items-center">
                                     <button onClick={()=>setSubTabPortal("COMUNICADOS")} className={`subtab-btn ${subTabPortal==="COMUNICADOS"?'subtab-active':'subtab-inactive'}`}>NOTICIAS</button>
                                     <button onClick={()=>setSubTabPortal("ENCUESTA")} className={`subtab-btn ${subTabPortal==="ENCUESTA"?'subtab-active':'subtab-inactive'}`}>ENCUESTA</button>
+                                    <button onClick={()=>setSubTabPortal("CUESTIONARIOS")} className={`subtab-btn ${subTabPortal==="CUESTIONARIOS"?'subtab-active':'subtab-inactive'}`}>CUESTIONARIOS</button>
                                     <button onClick={()=>setSubTabPortal("BENEFICIOS")} className={`subtab-btn ${subTabPortal==="BENEFICIOS"?'subtab-active':'subtab-inactive'}`}>BENEFICIOS</button>
                                     <button onClick={()=>setSubTabPortal("CALCULADORA")} className={`subtab-btn ${subTabPortal==="CALCULADORA"?'subtab-active':'subtab-inactive'}`}>SIMULADOR</button>
                                     <button onClick={()=>setSubTabPortal("VACACIONES")} className={`subtab-btn ${subTabPortal==="VACACIONES"?'subtab-active':'subtab-inactive'}`}>VACACIONES</button>
@@ -8012,6 +8929,8 @@
                                         </div>
                                     </div>
                                 )}
+
+                                {subTabPortal === "CUESTIONARIOS" && renderCuestionarios()}
 
                                 {subTabPortal === "ENCUESTA" && (
                                     <div className="space-y-4">
